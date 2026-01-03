@@ -115,24 +115,31 @@ class Trainer(Base):
         self.batch_generator = DataLoader(dataset=trainset_loader, batch_size=cfg.num_gpus*cfg.batch_size, shuffle=True, num_workers=cfg.num_thread, pin_memory=True)
         self.scene = trainset_loader.scene
         self.cam_dist = trainset_loader.cam_dist
-        self.smplx_params = trainset_loader.smplx_params
+        self.sam3d_params = getattr(trainset_loader, 'sam3d_params', None)
+        self.avg_shape_param = getattr(trainset_loader, 'avg_shape_param', None)
 
     def _make_model(self, epoch=None):
         if cfg.continue_train:
             ckpt = self.load_model()
             scene_point_num = ckpt['network']['scene_gaussian.point_num']
-            model = get_model(None, None, scene_point_num, self.smplx_params)
+            # Use sam3d_params (SAM 3D Body parameters)
+            params = self.sam3d_params
+            avg_shape_param = self.avg_shape_param
+            model = get_model(None, None, scene_point_num, params, avg_shape_param)
             model = DataParallel(model).cuda()
             model.module.load_state_dict(ckpt['network'], strict=False)
         else:
-            model = get_model(self.scene, self.cam_dist, None, self.smplx_params)
+            # Use sam3d_params (SAM 3D Body parameters)
+            params = self.sam3d_params
+            avg_shape_param = self.avg_shape_param
+            model = get_model(self.scene, self.cam_dist, None, params, avg_shape_param)
             model = DataParallel(model).cuda()
         optimizer = self.get_optimizer(model.module.optimizable_params)
         scheduler = self.get_scheduler()
 
         if cfg.continue_train:
             start_epoch = ckpt['epoch'] + 1
-            #optimizer.load_state_dict(ckpt['optimizer'], strict=False)
+            # optimizer.load_state_dict(ckpt['optimizer'], strict=False)
         else:
             start_epoch = 0
         model.train()
@@ -170,7 +177,8 @@ class Tester(Base):
         
         self.testset = testset_loader
         self.batch_generator = batch_generator
-        self.smplx_params = testset_loader.smplx_params
+        self.sam3d_params = getattr(testset_loader, 'sam3d_params', None)
+        self.avg_shape_param = getattr(testset_loader, 'avg_shape_param', None)
 
     def _make_model(self):
         model_path = os.path.join(cfg.model_dir, 'snapshot_%d.pth' % self.test_epoch)
@@ -181,7 +189,10 @@ class Tester(Base):
        
         # prepare network
         self.logger.info("Creating graph...")
-        model = get_model(None, None, scene_point_num, self.smplx_params)
+        # Use sam3d_params (SAM 3D Body parameters)
+        params = self.sam3d_params
+        avg_shape_param = self.avg_shape_param
+        model = get_model(None, None, scene_point_num, params, avg_shape_param)
         model = DataParallel(model).cuda()
         model.module.load_state_dict(ckpt['network'], strict=False)
         model.eval()

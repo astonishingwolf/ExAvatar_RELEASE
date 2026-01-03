@@ -6,6 +6,7 @@ from config import cfg
 from base import Tester
 import os
 import os.path as osp
+import shutil
 import cv2
 from utils.smpl_x import smpl_x
 from pytorch3d.io import save_obj
@@ -48,10 +49,14 @@ def main():
         scene_human_img_composed = out['scene_human_img_composed'].cpu().numpy()
         scene_human_img_refined_composed = out['scene_human_img_refined_composed'].cpu().numpy()
         batch_size = scene_human_img.shape[0]
+        # Delete old result folder if it exists, then create new one
+        save_root_path = cfg.result_dir
+        if osp.exists(save_root_path):
+            shutil.rmtree(save_root_path)
+        os.makedirs(save_root_path, exist_ok=True)
+        
         for i in range(batch_size):
             frame_idx = int(data['frame_idx'][i])
-            save_root_path = cfg.result_dir
-            os.makedirs(save_root_path, exist_ok=True)
 
             cv2.imwrite(osp.join(save_root_path, str(frame_idx) + '_scene.png'), scene_img[i].transpose(1,2,0)[:,:,::-1]*255)
             cv2.imwrite(osp.join(save_root_path, str(frame_idx) + '_human.png'), human_img[i].transpose(1,2,0)[:,:,::-1]*255)

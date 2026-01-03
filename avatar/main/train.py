@@ -48,7 +48,7 @@ def main():
             # densify and prune scene Gaussians
             if (not cfg.fit_pose_to_test) and (cur_itr < cfg.densify_end_itr):
                 with torch.no_grad():
-                    stats['mean_2d_grad'] = torch.stack([x.grad.detach() for x in stats['mean_2d']])
+                    stats['mean_2d_grad'] = torch.stack([x.grad.detach() if x.grad is not None else torch.zeros_like(x) for x in stats['mean_2d']])
                     stats.pop('mean_2d', None)
                     stats = {k: v for k,v in stats.items()}
                     trainer.model.module.adjust_gaussians(stats, trainer.model.module.scene_gaussian, cur_itr, trainer.optimizer)

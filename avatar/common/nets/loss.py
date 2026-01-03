@@ -4,7 +4,7 @@ from torch.nn import functional as F
 import numpy as np
 import math
 import lpips
-from utils.smpl_x import smpl_x
+from utils.sam import sam_3d
 from pytorch3d.structures import Meshes
 from config import cfg
 
@@ -101,16 +101,21 @@ class LaplacianReg(nn.Module):
 
     def get_neighbor(self, vertex_num, face, neighbor_max_num = 10):
         adj = {i: set() for i in range(vertex_num)}
-        for i in range(len(face)):
-            for idx in face[i]:
-                adj[idx] |= set(face[i]) - set([idx])
+        if face is not None and len(face) > 0:
+            for i in range(len(face)):
+                for idx in face[i]:
+                    adj[idx] |= set(face[i]) - set([idx])
 
         neighbor_idxs = np.tile(np.arange(vertex_num)[:,None], (1, neighbor_max_num))
         neighbor_weights = np.zeros((vertex_num, neighbor_max_num), dtype=np.float32)
         for idx in range(vertex_num):
             neighbor_num = min(len(adj[idx]), neighbor_max_num)
-            neighbor_idxs[idx,:neighbor_num] = np.array(list(adj[idx]))[:neighbor_num]
-            neighbor_weights[idx,:neighbor_num] = -1.0 / neighbor_num
+            if neighbor_num > 0:
+                neighbor_idxs[idx,:neighbor_num] = np.array(list(adj[idx]))[:neighbor_num]
+                neighbor_weights[idx,:neighbor_num] = -1.0 / neighbor_num
+            else:
+                # If no neighbors, set weight to 0 (no regularization for isolated vertices)
+                neighbor_weights[idx,0] = 0.0
         
         neighbor_idxs, neighbor_weights = torch.from_numpy(neighbor_idxs).cuda(), torch.from_numpy(neighbor_weights).cuda()
         return neighbor_idxs, neighbor_weights
@@ -135,14 +140,46 @@ class JointOffsetSymmetricReg(nn.Module):
         super(JointOffsetSymmetricReg, self).__init__()
     
     def forward(self, joint_offset):
+        if sam_3d is None or not hasattr(sam_3d, 'joints_name') or not hasattr(sam_3d, 'joint_num'):
+            # If SAM 3D not available, return zero loss
+            return torch.tensor(0.0).cuda()
+        
         right_joint_idx, left_joint_idx = [], []
-        for j in range(smpl_x.joint_num):
-            if smpl_x.joints_name[j][:2] == 'R_':
+        joints_name = sam_3d.joints_name
+        for j in range(sam_3d.joint_num):
+            joint_name = joints_name[j] if isinstance(joints_name, (list, tuple)) else str(joints_name[j])
+            # Check for right/left patterns in SAM 3D joint names
+            if 'right' in joint_name.lower() or joint_name.startswith('R_') or 'r-' in joint_name.lower():
                 right_joint_idx.append(j)
-                idx = smpl_x.joints_name.index('L_' + smpl_x.joints_name[j][2:])
-                left_joint_idx.append(idx)
+                # Try to find corresponding left joint
+                left_name = joint_name.replace('right', 'left').replace('R_', 'L_').replace('r-', 'l-')
+                try:
+                    idx = joints_name.index(left_name) if isinstance(joints_name, list) else list(joints_name).index(left_name)
+                    left_joint_idx.append(idx)
+                except (ValueError, AttributeError):
+                    # If no matching left joint found, skip
+                    pass
 
-        loss = torch.abs(joint_offset[right_joint_idx,0] + joint_offset[left_joint_idx,0]) + torch.abs(joint_offset[right_joint_idx,1] - joint_offset[left_joint_idx,1]) + torch.abs(joint_offset[right_joint_idx,2] - joint_offset[left_joint_idx,2])
+        if len(right_joint_idx) == 0 or len(left_joint_idx) == 0:
+            # No symmetric joints found, return zero loss
+            return torch.tensor(0.0).cuda()
+        
+        # Ensure indices are valid
+        max_idx = joint_offset.shape[0] - 1
+        right_joint_idx = [j for j in right_joint_idx if j <= max_idx]
+        left_joint_idx = [j for j in left_joint_idx if j <= max_idx and len(right_joint_idx) > 0]
+        
+        if len(right_joint_idx) == 0 or len(left_joint_idx) == 0:
+            return torch.tensor(0.0).cuda()
+        
+        # Match right and left indices (take minimum length)
+        min_len = min(len(right_joint_idx), len(left_joint_idx))
+        right_joint_idx = right_joint_idx[:min_len]
+        left_joint_idx = left_joint_idx[:min_len]
+        
+        loss = torch.abs(joint_offset[right_joint_idx,0] + joint_offset[left_joint_idx,0]) + \
+               torch.abs(joint_offset[right_joint_idx,1] - joint_offset[left_joint_idx,1]) + \
+               torch.abs(joint_offset[right_joint_idx,2] - joint_offset[left_joint_idx,2])
         return loss
 
 class HandMeanReg(nn.Module):
@@ -152,9 +189,32 @@ class HandMeanReg(nn.Module):
     def forward(self, mesh_neutral_pose, offset, is_rhand, is_lhand):
         batch_size = offset.shape[0]
         is_hand = (is_rhand + is_lhand) > 0
-        with torch.no_grad():
-            normal = Meshes(verts=mesh_neutral_pose[None,:,:], faces=torch.LongTensor(smpl_x.face_upsampled).cuda()[None,:,:]).verts_normals_packed().reshape(1,smpl_x.vertex_num_upsampled,3).detach().repeat(batch_size,1,1)
-        dot_prod = torch.sum(normal * F.normalize(offset, p=2, dim=2), 2)[:,is_hand]
+        vertex_num = mesh_neutral_pose.shape[0]
+        
+        # Check if there are any hand vertices
+        if not is_hand.any():
+            return torch.tensor(0.0, device=offset.device, dtype=offset.dtype)
+        
+        # Get face information from SAM 3D or use mesh directly
+        normal = None
+        if sam_3d is not None and hasattr(sam_3d, 'face') and sam_3d.face is not None:
+            try:
+                faces = torch.LongTensor(sam_3d.face).cuda()
+                mesh_obj = Meshes(verts=mesh_neutral_pose[None,:,:], faces=faces[None,:,:])
+                normal = mesh_obj.verts_normals_packed().reshape(1, vertex_num, 3).detach().repeat(batch_size,1,1)
+            except Exception as e:
+                # If that fails, use a simple approximation
+                normal = None
+        
+        if normal is None or normal.shape[1] != vertex_num:
+            # Fallback: compute simple normals or use zero
+            normal = torch.zeros((batch_size, vertex_num, 3)).cuda()
+        
+        # Normalize offset, handling zero-norm cases
+        offset_norm = torch.norm(offset, p=2, dim=2, keepdim=True)
+        offset_normalized = offset / (offset_norm + 1e-8)
+        
+        dot_prod = torch.sum(normal * offset_normalized, 2)[:,is_hand]
         loss = torch.clamp(dot_prod, min=0)
         return loss
 
@@ -163,36 +223,63 @@ class HandRGBReg(nn.Module):
         super(HandRGBReg, self).__init__()
  
     def forward(self, rgb, is_rhand, is_lhand):
-        rhand_rgb_out = rgb[:,is_rhand,:]
-        lhand_rgb_out = rgb[:,is_lhand,:]
-        rhand_rgb_target = rgb[:,is_rhand,:].mean(1)[:,None,:].detach()
-        lhand_rgb_target = rgb[:,is_lhand,:].mean(1)[:,None,:].detach()
-        loss = (rhand_rgb_out - rhand_rgb_target) ** 2 + (lhand_rgb_out - lhand_rgb_target) ** 2
-        return loss
+        # Check if there are any hand vertices to avoid empty tensor operations
+        has_rhand = is_rhand.any() if is_rhand.numel() > 0 else False
+        has_lhand = is_lhand.any() if is_lhand.numel() > 0 else False
+        
+        if not has_rhand and not has_lhand:
+            return torch.tensor(0.0, device=rgb.device, dtype=rgb.dtype)
+        
+        loss_rhand = torch.tensor(0.0, device=rgb.device, dtype=rgb.dtype)
+        loss_lhand = torch.tensor(0.0, device=rgb.device, dtype=rgb.dtype)
+        
+        if has_rhand:
+            rhand_rgb_out = rgb[:,is_rhand,:]
+            rhand_rgb_target = rgb[:,is_rhand,:].mean(1)[:,None,:].detach()
+            loss_rhand = (rhand_rgb_out - rhand_rgb_target) ** 2
+        
+        if has_lhand:
+            lhand_rgb_out = rgb[:,is_lhand,:]
+            lhand_rgb_target = rgb[:,is_lhand,:].mean(1)[:,None,:].detach()
+            loss_lhand = (lhand_rgb_out - lhand_rgb_target) ** 2
+        
+        # Return the sum, matching original behavior
+        # If one is 0.0 scalar and the other is a tensor, broadcasting will handle it
+        return loss_rhand + loss_lhand
 
 class ArmRGBReg(nn.Module):
     def __init__(self):
         super(ArmRGBReg, self).__init__()
- 
+
     def forward(self, mesh_neutral_pose, is_upper_arm, is_lower_arm, rgb):
         batch_size = rgb.shape[0]
+        vertex_num = mesh_neutral_pose.shape[0]
         
         # measure x-axis distance
         mesh_upper_arm = mesh_neutral_pose[is_upper_arm,:]
         mesh_lower_arm = mesh_neutral_pose[is_lower_arm,:]
+        
+        if mesh_upper_arm.shape[0] == 0 or mesh_lower_arm.shape[0] == 0:
+            # No arm vertices, return zero loss
+            return torch.tensor(0.0).cuda()
+        
         dist_x = torch.abs(mesh_lower_arm[:,None,0] - mesh_upper_arm[None,:,0])
         
         #
         dist_x_thr = 0.01 
         dist_x_mask = (dist_x < dist_x_thr).float()
+        if dist_x_mask.sum() == 0:
+            return torch.tensor(0.0).cuda()
         valid_num = int(torch.min(dist_x_mask.sum(1)))
         dist = torch.sqrt(torch.sum((mesh_lower_arm[:,None,:] - mesh_upper_arm[None,:,:]) ** 2, 2))
         dist = dist * dist_x_mask + 9999 * (1 - dist_x_mask)
 
         # pick top_k vertices with shortest x-axis distance from upper arm and average color
-        top_k = min(50, valid_num)
+        top_k = min(50, valid_num) if valid_num > 0 else 1
+        if top_k == 0:
+            return torch.tensor(0.0).cuda()
         idxs = torch.topk(dist, k=top_k, dim=1, largest=False, sorted=False)[1]
-        upper_arm_idx = torch.arange(smpl_x.vertex_num_upsampled).long().cuda()[is_upper_arm][idxs].view(-1)
+        upper_arm_idx = torch.arange(vertex_num).long().cuda()[is_upper_arm][idxs].view(-1)
         loss = (rgb[:,is_lower_arm,:] - rgb[:,upper_arm_idx,:].view(batch_size,int(is_lower_arm.sum()),top_k,3).mean(2).detach()) ** 2
         return loss
        

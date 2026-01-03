@@ -1,6 +1,7 @@
 import os
 import os.path as osp
 import sys
+import shutil
 
 class Config:
     
@@ -69,6 +70,9 @@ class Config:
             self.model_dir = osp.join(self.model_dir, subject_id)
             self.result_dir = osp.join(self.result_dir, subject_id)
         os.makedirs(self.model_dir, exist_ok=True)
+        # Delete old result_dir if it exists, then create new one
+        if osp.exists(self.result_dir):
+            shutil.rmtree(self.result_dir)
         os.makedirs(self.result_dir, exist_ok=True)
 
     def set_stage(self, itr):

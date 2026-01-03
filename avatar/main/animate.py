@@ -9,8 +9,7 @@ from glob import glob
 from tqdm import tqdm
 from config import cfg
 from base import Tester
-from utils.smpl_x import smpl_x
-from utils.vis import render_mesh
+from utils.sam import sam_3d
 
 def parse_args():
     parser = argparse.ArgumentParser()
@@ -31,71 +30,271 @@ def main():
 
     tester = Tester(args.test_epoch)
 
-    # load ID information
-    root_path = osp.join('..', 'data', cfg.dataset, 'data', cfg.subject_id)
-    with open(osp.join(root_path, 'smplx_optimized', 'shape_param.json')) as f:
-        shape_param = torch.FloatTensor(json.load(f))
-    with open(osp.join(root_path, 'smplx_optimized', 'face_offset.json')) as f:
-        face_offset = torch.FloatTensor(json.load(f))
-    with open(osp.join(root_path, 'smplx_optimized', 'joint_offset.json')) as f:
-        joint_offset = torch.FloatTensor(json.load(f))
-    with open(osp.join(root_path, 'smplx_optimized', 'locator_offset.json')) as f:
-        locator_offset = torch.FloatTensor(json.load(f))
-    smpl_x.set_id_info(shape_param, face_offset, joint_offset, locator_offset)
-
-    tester.smplx_params = None
+    # Check if motion_path is a .pth file - if so, load it directly
+    motion_path = args.motion_path
+    is_pth_file = motion_path.endswith('.pth')
+    
+    # Load SAM 3D parameters
+    sam3d_params = {}
+    
+    if is_pth_file:
+        # Load directly from the pth file provided as motion_path
+        sam3d_results_path = motion_path
+    else:
+        # Load from dataset directory
+        root_path = osp.join('..', 'data', cfg.dataset, 'data', cfg.subject_id)
+        sam3d_results_path = osp.join(root_path, 'sam3d', 'mhr_results.pth')
+    
+    # Load SAM 3D parameters from mhr_results.pth file
+    if osp.exists(sam3d_results_path):
+        print(f"Loading SAM 3D results from {sam3d_results_path}")
+        try:
+            import gc
+            data = torch.load(sam3d_results_path, map_location='cpu', weights_only=False)
+            results_dict = data.get('results', {})
+            
+            def to_numpy(val):
+                if isinstance(val, torch.Tensor):
+                    return val.cpu().numpy().astype(np.float32)
+                elif isinstance(val, np.ndarray):
+                    return val.astype(np.float32)
+                else:
+                    return np.array(val, dtype=np.float32)
+            
+            for image_filename, image_result in results_dict.items():
+                if image_filename in ['metadata', 'failed_images']:
+                    continue
+                try:
+                    frame_idx = int(image_filename.split('.')[0])
+                except (ValueError, AttributeError):
+                    continue
+                
+                nested_results = image_result.get('results', [])
+                if not nested_results or len(nested_results) == 0:
+                    continue
+                
+                person_result = nested_results[0]
+                sam3d_output = {}
+                
+                if 'pred_vertices' in person_result:
+                    sam3d_output['pred_vertices'] = to_numpy(person_result['pred_vertices'])
+                if 'pred_keypoints_3d' in person_result:
+                    sam3d_output['pred_keypoints_3d'] = to_numpy(person_result['pred_keypoints_3d'])
+                if 'pred_pose_raw' in person_result:
+                    sam3d_output['pred_pose_raw'] = to_numpy(person_result['pred_pose_raw'])
+                if 'pred_cam_t' in person_result:
+                    sam3d_output['pred_cam_t'] = to_numpy(person_result['pred_cam_t'])
+                elif 'trans' in person_result:
+                    sam3d_output['pred_cam_t'] = to_numpy(person_result['trans'])
+                if 'global_rot' in person_result:
+                    sam3d_output['global_rot'] = to_numpy(person_result['global_rot'])
+                if 'body_pose_params' in person_result:
+                    sam3d_output['body_pose_params'] = to_numpy(person_result['body_pose_params'])
+                if 'hand_pose_params' in person_result:
+                    sam3d_output['hand_pose_params'] = to_numpy(person_result['hand_pose_params'])
+                if 'shape_params' in person_result:
+                    sam3d_output['shape_params'] = to_numpy(person_result['shape_params'])
+                if 'scale_params' in person_result:
+                    sam3d_output['scale_params'] = to_numpy(person_result['scale_params'])
+                
+                # Check if camera parameters are stored in the pth file
+                if 'cam_int' in person_result or 'focal_length' in person_result:
+                    if 'cam_int' in person_result:
+                        cam_int = to_numpy(person_result['cam_int'])
+                        if cam_int.shape == (3, 3):
+                            sam3d_output['focal'] = np.array([cam_int[0, 0], cam_int[1, 1]], dtype=np.float32)
+                            sam3d_output['princpt'] = np.array([cam_int[0, 2], cam_int[1, 2]], dtype=np.float32)
+                    elif 'focal_length' in person_result:
+                        focal = to_numpy(person_result['focal_length'])
+                        if isinstance(focal, np.ndarray) and focal.shape == (2,):
+                            sam3d_output['focal'] = focal
+                        else:
+                            focal_val = float(focal) if not isinstance(focal, np.ndarray) else float(focal.item() if focal.size == 1 else focal[0])
+                            sam3d_output['focal'] = np.array([focal_val, focal_val], dtype=np.float32)
+                
+                if sam3d_output:
+                    sam3d_params[frame_idx] = sam3d_output
+            
+            print(f"Loaded SAM 3D parameters for {len(sam3d_params)} frames")
+        except Exception as e:
+            print(f"Error loading SAM 3D results: {e}")
+            import traceback
+            traceback.print_exc()
+            if is_pth_file:
+                raise  # If pth file was explicitly provided, raise error
+    else:
+        if is_pth_file:
+            raise RuntimeError(f"PTH file not found: {sam3d_results_path}")
+        print(f"Warning: SAM 3D results file not found at {sam3d_results_path}")
+        print("Will try to load from motion_path if available.")
+    
+    # Set SAM 3D identity info from loaded parameters
+    if sam_3d is not None and len(sam3d_params) > 0:
+        # Use shape params from first frame if available
+        first_frame_idx = min(sam3d_params.keys())
+        first_result = sam3d_params[first_frame_idx]
+        shape_param = None
+        if 'shape_params' in first_result:
+            shape_param = torch.from_numpy(first_result['shape_params']).float().cuda()
+            if shape_param.dim() == 1:
+                shape_param = shape_param.unsqueeze(0)
+        
+        if hasattr(sam_3d, 'set_id_info'):
+            sam_3d.set_id_info(shape_param=shape_param, face_offset=None, joint_offset=None)
+        if shape_param is not None:
+            sam_3d.shape_param = shape_param
+    
+    tester.sam3d_params = sam3d_params if len(sam3d_params) > 0 else None
     tester._make_model()
 
-    motion_path = args.motion_path
-    if motion_path[-1] == '/':
-        motion_name = motion_path[:-1].split('/')[-1]
-    else:        
-        motion_name = motion_path.split('/')[-1]
-    frame_idx_list = sorted([int(x.split('/')[-1][:-5]) for x in glob(osp.join(args.motion_path, 'smplx_optimized', 'smplx_params_smoothed', '*.json'))])
-    render_shape = cv2.imread(osp.join(args.motion_path, 'frames', str(frame_idx_list[0]) + '.png')).shape[:2]
-    video_out = cv2.VideoWriter(motion_name + '.mp4', cv2.VideoWriter_fourcc(*'mp4v'), 30, (render_shape[1]*3, render_shape[0]))
+    # Determine motion name and base directory
+    if is_pth_file:
+        motion_name = osp.basename(motion_path).replace('.pth', '')
+        # Try to find the base directory (parent of sam3d folder)
+        base_dir = osp.dirname(osp.dirname(motion_path))  # Go up from sam3d/mhr_results.pth
+    else:
+        if motion_path[-1] == '/':
+            motion_name = motion_path[:-1].split('/')[-1]
+        else:        
+            motion_name = motion_path.split('/')[-1]
+        base_dir = motion_path
+    
+    # Create output directory for saving images
+    output_dir = osp.join('.', motion_name + '_output')
+    os.makedirs(output_dir, exist_ok=True)
+    print(f"Saving output video to: {motion_name}.mp4")
+    print(f"Saving individual images to: {output_dir}/")
+    
+    # Get frame list from SAM 3D params
+    if len(sam3d_params) > 0:
+        frame_idx_list = sorted(sam3d_params.keys())
+    else:
+        # Fallback: try to get frames from motion path
+        frame_files = glob(osp.join(base_dir, 'frames', '*.png'))
+        if not frame_files:
+            frame_files = glob(osp.join(base_dir, '*.png'))
+        if frame_files:
+            frame_idx_list = sorted([int(osp.basename(f).split('.')[0]) for f in frame_files])
+        else:
+            raise RuntimeError(f"Could not find frames. SAM 3D params: {len(sam3d_params)}, checked: {base_dir}")
+    
+    # Determine render shape - try to load an image or use default
+    render_shape = (1024, 1024)  # Default
+    if not is_pth_file:
+        img_path = osp.join(base_dir, 'frames', str(frame_idx_list[0]) + '.png')
+        if osp.exists(img_path):
+            render_shape = cv2.imread(img_path).shape[:2]
+    elif len(sam3d_params) > 0:
+        # Try to infer from dataset directory
+        dataset_img_path = osp.join('..', 'data', cfg.dataset, 'data', cfg.subject_id, 'frames', str(frame_idx_list[0]) + '.png')
+        if osp.exists(dataset_img_path):
+            render_shape = cv2.imread(dataset_img_path).shape[:2]
+    video_out = cv2.VideoWriter(motion_name + '.mp4', cv2.VideoWriter_fourcc(*'mp4v'), 30, (render_shape[1], render_shape[0]))
+    
     for frame_idx in tqdm(frame_idx_list):
-        with open(osp.join(args.motion_path, 'cam_params', str(frame_idx) + '.json')) as f:
-            cam_param = {k: torch.FloatTensor(v).cuda() for k,v in json.load(f).items()}
-        with open(osp.join(args.motion_path, 'smplx_optimized', 'smplx_params_smoothed', str(frame_idx) + '.json')) as f:
-            smplx_param = {k: torch.FloatTensor(v).cuda().view(-1) for k,v in json.load(f).items()}
+        # Load camera parameters
+        # First try to get from pth file if available
+        cam_param = None
+        if frame_idx in sam3d_params and 'focal' in sam3d_params[frame_idx]:
+            focal = sam3d_params[frame_idx]['focal']
+            princpt = sam3d_params[frame_idx].get('princpt', np.array([render_shape[1]/2, render_shape[0]/2], dtype=np.float32))
+            cam_param = {
+                'R': torch.eye(3).float().cuda(),
+                't': torch.zeros((3)).float().cuda(),
+                'focal': torch.FloatTensor(focal).cuda(),
+                'princpt': torch.FloatTensor(princpt).cuda()
+            }
+        else:
+            # Try to load from cam_params directory
+            cam_param_path = osp.join(base_dir, 'cam_params', str(frame_idx) + '.json')
+            if osp.exists(cam_param_path):
+                with open(cam_param_path) as f:
+                    cam_param = {k: torch.FloatTensor(v).cuda() for k,v in json.load(f).items()}
+            else:
+                # Use default camera if not found
+                cam_param = {
+                    'R': torch.eye(3).float().cuda(),
+                    't': torch.zeros((3)).float().cuda(),
+                    'focal': torch.FloatTensor([1500, 1500]).cuda(),
+                    'princpt': torch.FloatTensor([render_shape[1]/2, render_shape[0]/2]).cuda()
+                }
+        
+        # Get SAM 3D parameters for this frame
+        if frame_idx in sam3d_params:
+            sam3d_result = sam3d_params[frame_idx]
+            # Convert to torch tensors and create sam3d_param dict
+            sam3d_param = {}
+            
+            if 'global_rot' in sam3d_result:
+                sam3d_param['global_rot'] = torch.from_numpy(sam3d_result['global_rot']).float().cuda()
+                if sam3d_param['global_rot'].dim() == 0:
+                    sam3d_param['global_rot'] = sam3d_param['global_rot'].unsqueeze(0)
+            else:
+                sam3d_param['global_rot'] = torch.zeros((3,)).float().cuda()
+            
+            if 'body_pose_params' in sam3d_result:
+                sam3d_param['body_pose_params'] = torch.from_numpy(sam3d_result['body_pose_params']).float().cuda()
+            else:
+                sam3d_param['body_pose_params'] = torch.zeros((130,)).float().cuda()
+            
+            if 'hand_pose_params' in sam3d_result:
+                sam3d_param['hand_pose_params'] = torch.from_numpy(sam3d_result['hand_pose_params']).float().cuda()
+            else:
+                sam3d_param['hand_pose_params'] = torch.zeros((108,)).float().cuda()
+            
+            if 'scale_params' in sam3d_result:
+                sam3d_param['scale_params'] = torch.from_numpy(sam3d_result['scale_params']).float().cuda()
+            else:
+                num_scale_comps = tester.model.module.human_gaussian.mhr_head.num_scale_comps if hasattr(tester.model.module.human_gaussian, 'mhr_head') else 28
+                sam3d_param['scale_params'] = torch.zeros((num_scale_comps,)).float().cuda()
+            
+            if 'shape_params' in sam3d_result:
+                sam3d_param['shape_params'] = torch.from_numpy(sam3d_result['shape_params']).float().cuda()
+            else:
+                num_shape_comps = tester.model.module.human_gaussian.mhr_head.num_shape_comps if hasattr(tester.model.module.human_gaussian, 'mhr_head') else 45
+                sam3d_param['shape_params'] = torch.zeros((num_shape_comps,)).float().cuda()
+            
+            if 'pred_cam_t' in sam3d_result:
+                sam3d_param['trans'] = torch.from_numpy(sam3d_result['pred_cam_t']).float().cuda()
+            elif 'trans' in sam3d_result:
+                sam3d_param['trans'] = torch.from_numpy(sam3d_result['trans']).float().cuda()
+            else:
+                sam3d_param['trans'] = torch.zeros((3,)).float().cuda()
+            
+            # Expression params (zero for now, can be loaded if available)
+            num_face_comps = tester.model.module.human_gaussian.mhr_head.num_face_comps if hasattr(tester.model.module.human_gaussian, 'mhr_head') else 72
+            sam3d_param['expr_params'] = torch.zeros((num_face_comps,)).float().cuda()
+        else:
+            # Fallback: create neutral pose parameters
+            num_scale_comps = tester.model.module.human_gaussian.mhr_head.num_scale_comps if hasattr(tester.model.module.human_gaussian, 'mhr_head') else 28
+            num_shape_comps = tester.model.module.human_gaussian.mhr_head.num_shape_comps if hasattr(tester.model.module.human_gaussian, 'mhr_head') else 45
+            num_face_comps = tester.model.module.human_gaussian.mhr_head.num_face_comps if hasattr(tester.model.module.human_gaussian, 'mhr_head') else 72
+            
+            sam3d_param = {
+                'global_rot': torch.zeros((3,)).float().cuda(),
+                'body_pose_params': torch.zeros((130,)).float().cuda(),
+                'hand_pose_params': torch.zeros((108,)).float().cuda(),
+                'scale_params': torch.zeros((num_scale_comps,)).float().cuda(),
+                'shape_params': torch.zeros((num_shape_comps,)).float().cuda(),
+                'expr_params': torch.zeros((num_face_comps,)).float().cuda(),
+                'trans': torch.zeros((3,)).float().cuda(),
+            }
 
         # forward
         with torch.no_grad():
-            human_asset, human_asset_refined, human_offset, mesh_neutral_pose = tester.model.module.human_gaussian(smplx_param, cam_param)
+            human_asset, human_asset_refined, human_offset, mesh_neutral_pose = tester.model.module.human_gaussian(sam3d_param, cam_param)
             human_render = tester.model.module.gaussian_renderer(human_asset, render_shape, cam_param)
        
-        # smplx mesh render
-        root_pose = smplx_param['root_pose'].view(1,3)
-        body_pose = smplx_param['body_pose'].view(1,(len(smpl_x.joint_part['body'])-1)*3)
-        jaw_pose = smplx_param['jaw_pose'].view(1,3)
-        leye_pose = smplx_param['leye_pose'].view(1,3)
-        reye_pose = smplx_param['reye_pose'].view(1,3)
-        lhand_pose = smplx_param['lhand_pose'].view(1,len(smpl_x.joint_part['lhand'])*3)
-        rhand_pose = smplx_param['rhand_pose'].view(1,len(smpl_x.joint_part['rhand'])*3)
-        expr = smplx_param['expr'].view(1,smpl_x.expr_param_dim)
-        trans = smplx_param['trans'].view(1,3)
-        shape = tester.model.module.human_gaussian.shape_param[None]
-        face_offset = smpl_x.face_offset.cuda()[None]
-        joint_offset = tester.model.module.human_gaussian.joint_offset[None]
-        output = tester.model.module.smplx_layer(global_orient=root_pose, body_pose=body_pose, jaw_pose=jaw_pose, leye_pose=leye_pose, reye_pose=reye_pose, left_hand_pose=lhand_pose, right_hand_pose=rhand_pose, expression=expr, betas=shape, transl=trans, face_offset=face_offset, joint_offset=joint_offset)
-        mesh = output.vertices[0]
-        mesh_render = render_mesh(mesh, smpl_x.face, cam_param, np.ones((render_shape[0],render_shape[1],3), dtype=np.float32)*255).astype(np.uint8)
-
-        img = cv2.imread(osp.join(args.motion_path, 'frames', str(frame_idx) + '.png'))
+        # Get rendered image
         render = (human_render['img'].cpu().numpy().transpose(1,2,0)[:,:,::-1]*255).copy().astype(np.uint8)
        
-        font_size = 1.5
-        thick = 3
-        cv2.putText(img, 'image', (int(1/3*img.shape[1]), int(0.05*img.shape[0])), cv2.FONT_HERSHEY_SIMPLEX, font_size, [51,51,255], thick, 2) 
-        cv2.putText(mesh_render, 'rendered SMPL-X mesh', (int(1/5*mesh_render.shape[1]), int(0.05*mesh_render.shape[0])), cv2.FONT_HERSHEY_SIMPLEX, font_size, [51,51,255], thick, 2)
-        cv2.putText(render, 'render', (int(1/3*render.shape[1]), int(0.05*render.shape[0])), cv2.FONT_HERSHEY_SIMPLEX, font_size, [51,51,255], thick, 2) 
-
-        out = np.concatenate((img, mesh_render, render),1).astype(np.uint8)
-        out = cv2.putText(out, str(frame_idx), (int(out.shape[1]*0.05), int(out.shape[0]*0.05)), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0,0,255), 2, 2)
-        video_out.write(out)
+        out = cv2.putText(render.copy(), str(frame_idx), (int(render.shape[1]*0.05), int(render.shape[0]*0.05)), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0,0,255), 2, 2)
+        video_out.write(out)        
+        cv2.imwrite(osp.join(output_dir, f'{frame_idx:05d}.png'), out)
     
     video_out.release()
+    print(f"Animation complete! Video saved to: {motion_name}.mp4")
+    print(f"Individual frames saved to: {output_dir}/")
     
 if __name__ == "__main__":
     main()
