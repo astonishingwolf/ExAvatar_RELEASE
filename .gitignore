@@ -1,0 +1,220 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyc
+*.pyo
+*.pyd
+.Python
+
+# Model checkpoints and weights (commonly large files)
+*.pth
+*.pt
+*.ckpt
+*.h5
+*.hdf5
+*.pkl
+*.pickle
+*.safetensors
+*.bin
+*.model
+*.weights
+*.pb
+*.onnx
+*.tflite
+*.mlmodel
+
+# Large data files
+*.npy
+*.npz
+*.mat
+*.data
+*.feather
+*.parquet
+*.arrow
+
+# Video files
+*.mp4
+*.avi
+*.mov
+*.mkv
+*.flv
+*.wmv
+*.webm
+*.m4v
+*.3gp
+*.ogv
+
+# Audio files (often large)
+*.wav
+*.mp3
+*.flac
+*.aac
+*.ogg
+*.wma
+
+# Image files (selective - uncomment if you want to ignore all images)
+# *.png
+# *.jpg
+# *.jpeg
+# *.gif
+# *.bmp
+# *.tiff
+# *.tif
+# *.webp
+# *.ico
+
+# Large archives and compressed files
+*.tar
+*.tar.gz
+*.tgz
+*.zip
+*.rar
+*.7z
+*.bz2
+*.gz
+*.xz
+
+# Database files
+*.db
+*.sqlite
+*.sqlite3
+*.db-shm
+*.db-wal
+
+# Log files
+*.log
+*.out
+*.err
+nohup.out
+*.log.*
+
+# Output directories
+output/
+outputs/
+results/
+result/
+checkpoints/
+checkpoint/
+snapshots/
+snapshot/
+logs/
+log/
+wandb/
+tensorboard/
+runs/
+tb_logs/
+
+# Model dump directories
+model_dump/
+models/
+weights/
+pretrained/
+
+# Test and debug outputs
+test_check/
+test_output/
+debug/
+sandbox/
+tmp/
+temp/
+*.tmp
+
+# IDE and editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+*.sublime-project
+*.sublime-workspace
+
+# Environment files
+.env
+.venv
+env/
+venv/
+ENV/
+env.bak/
+venv.bak/
+*.egg-info/
+
+# Jupyter Notebook
+.ipynb_checkpoints/
+*.ipynb_checkpoints
+
+# Distribution / packaging
+build/
+dist/
+*.egg
+*.egg-info/
+.eggs/
+
+# Cache directories
+.cache/
+*.cache
+.pytest_cache/
+.mypy_cache/
+.dmypy.json
+dmypy.json
+
+# Large text files (logs, dumps)
+*.txt.bak
+*.csv.bak
+dump.txt
+*.dump
+
+# Project-specific output directories
+avatar/output/
+avatar/main/mhr_results_output/
+avatar/main/neutral_pose/
+fitting/output/
+fitting/results/
+
+# Git LFS files (if using Git LFS)
+*.psd
+*.ai
+*.sketch
+
+# Compiled files
+*.o
+*.so
+*.dylib
+*.dll
+
+# Large configuration or data files
+*.yaml.bak
+*.yml.bak
+config.bak
+
+# SAM-3D-Body specific (model files)
+avatar/thirdparty/sam-3d-body/assets/*.pt
+avatar/thirdparty/sam-3d-body/assets/*.pth
+avatar/thirdparty/sam-3d-body/checkpoints/
+avatar/thirdparty/sam-3d-body/data/
+
+# Scene and human model outputs
+*.ply
+*.obj.bak
+*.mesh
+
+# Large JSON files (often data dumps)
+*.json.bak
+*.jsonl
+*.json.gz
+
+# SLURM and cluster files
+*.sbatch
+slurm-*.out
+
+# Coverage reports
+htmlcov/
+.coverage
+.coverage.*
+coverage.xml
+
+# Profiling data
+*.prof
+*.pstats
+

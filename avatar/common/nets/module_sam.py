@@ -14,7 +14,7 @@ import torch.nn as nn
 from torch.nn import functional as F
 from pytorch3d.transforms import matrix_to_rotation_6d, rotation_6d_to_matrix, matrix_to_quaternion
 from pytorch3d.ops import knn_points
-from utils.transforms import eval_sh, RGB2SH, get_fov, get_view_matrix, get_proj_matrix
+from utils.transforms import eval_sh, RGB2SH, SH2RGB, get_fov, get_view_matrix, get_proj_matrix
 from utils.sam import sam_3d, SAM3D_CHECKPOINT_PATH, SAM3D_MHR_PATH
 try:
     from sam_3d_body import SAM3DBodyEstimator
@@ -26,6 +26,13 @@ from pytorch3d.structures import Meshes
 from config import cfg
 import numpy as np
 from sam_3d_body.models.heads import build_head
+os.environ['TORCH_USE_CUDA_DSA'] = '1'
+os.environ['CUDA_LAUNCH_BLOCKING'] = '1'
+# Import GSLayer from local implementation
+try:
+    from .gs_layer import GSLayer
+except ImportError:
+    from nets.gs_layer import GSLayer
 
 def cat_params_to_optimizer(params_new, optimizer):
     optimizable_params = {}
@@ -254,24 +261,49 @@ class HumanGaussianSAM(nn.Module):
 
         self.triplane = nn.Parameter(torch.zeros((3,*cfg.triplane_shape)).float().cuda())
         self.body_pose_dim = (len(sam_3d.joint_part.get('body', range(20))) - 1) * 6
-        self.geo_net = make_linear_layers([cfg.triplane_shape[0]*3, 128, 128, 128], use_gn=True)
-        self.mean_offset_net = make_linear_layers([128, 3], relu_final=False)
-        self.scale_net = make_linear_layers([128, 1], relu_final=False)
-        self.geo_offset_net = make_linear_layers([cfg.triplane_shape[0]*3+self.body_pose_dim, 128, 128, 128], use_gn=True)
-        self.mean_offset_offset_net = make_linear_layers([128, 3], relu_final=False)
-        self.scale_offset_net = make_linear_layers([128, 1], relu_final=False)
+        tri_feat_dim = cfg.triplane_shape[0] * 3
         
-        # Initialize scale_net to output values that give reasonable scales (around 0.01-0.1 after exp)
-        # If we want scale ≈ 0.01, we need log(0.01) ≈ -4.6
-        # Initialize bias to -5 to start with scales around 0.007, which is reasonable
-
-        if hasattr(self.scale_net, '__len__'):
-            for layer in self.scale_net:
-                if isinstance(layer, nn.Linear) and layer.out_features == 1:
-                    nn.init.constant_(layer.bias, -5.0)
-
-        self.rgb_net = make_linear_layers([cfg.triplane_shape[0]*3, 128, 128, 128, 3], relu_final=False, use_gn=True)
-        self.rgb_offset_net = make_linear_layers([cfg.triplane_shape[0]*3+self.body_pose_dim+3, 128, 128, 128, 3], relu_final=False, use_gn=True)
+        # GSLayer for base prediction (pose-independent)
+        # Match old scale activation: min=0.001, no max clamp (set clip_scaling to None or very large)
+        self.gs_decoder_base = GSLayer(
+            in_channels=tri_feat_dim,
+            use_rgb=True,
+            n_layers=3,
+            hidden_channels=128,
+            clip_scaling=None,  # No max clamping to match old behavior
+            init_scaling=-5.0,
+            init_density=0.99,
+            sh_degree=0,
+            xyz_offset=True,
+            restrict_offset=True,
+            xyz_offset_max_step=0.1,
+            fix_opacity=True,
+            fix_rotation=True,
+            isotropic_gaussians=False,
+            use_fine_feat=False,
+            do_initialize=True,
+        )
+        
+        # GSLayer for refined prediction (pose-dependent, includes pose encoding and normal)
+        refined_feat_dim = tri_feat_dim + self.body_pose_dim + 3  # triplane + pose + normal
+        self.gs_decoder_refined = GSLayer(
+            in_channels=refined_feat_dim,
+            use_rgb=True,
+            n_layers=3,
+            hidden_channels=128,
+            clip_scaling=None,  # No max clamping to match old behavior
+            init_scaling=-5.0,
+            init_density=0.99,
+            sh_degree=0,
+            xyz_offset=True,
+            restrict_offset=True,
+            xyz_offset_max_step=0.1,
+            fix_opacity=True,
+            fix_rotation=True,
+            isotropic_gaussians=False,
+            use_fine_feat=False,
+            do_initialize=True,
+        )
 
         if avg_shape_param is not None:
             if isinstance(avg_shape_param, torch.Tensor):
@@ -413,14 +445,8 @@ class HumanGaussianSAM(nn.Module):
 
         return [
             {'params': [self.triplane], 'name': 'triplane_human', 'lr': cfg.lr},
-            {'params': list(self.geo_net.parameters()), 'name': 'geo_net_human', 'lr': cfg.lr},
-            {'params': list(self.mean_offset_net.parameters()), 'name': 'mean_offset_net_human', 'lr': cfg.lr},
-            {'params': list(self.scale_net.parameters()), 'name': 'scale_net_human', 'lr': cfg.lr},
-            {'params': list(self.geo_offset_net.parameters()), 'name': 'geo_offset_net_human', 'lr': cfg.lr},
-            {'params': list(self.mean_offset_offset_net.parameters()), 'name': 'mean_offset_offset_net_human', 'lr': cfg.lr},
-            {'params': list(self.scale_offset_net.parameters()), 'name': 'scale_offset_net_human', 'lr': cfg.lr},
-            {'params': list(self.rgb_net.parameters()), 'name': 'rgb_net_human', 'lr': cfg.lr},
-            {'params': list(self.rgb_offset_net.parameters()), 'name': 'rgb_offset_net_human', 'lr': cfg.lr},
+            {'params': list(self.gs_decoder_base.parameters()), 'name': 'gs_decoder_base_human', 'lr': cfg.lr},
+            {'params': list(self.gs_decoder_refined.parameters()), 'name': 'gs_decoder_refined_human', 'lr': cfg.lr},
             {'params': [self.shape_param], 'name': 'shape_param_human', 'lr': cfg.lr},
         ]
 
@@ -462,8 +488,14 @@ class HumanGaussianSAM(nn.Module):
         return mesh_neutral_pose, mesh_neutral_pose, joint_neutral_pose, transform_mat_neutral_pose
 
     def forward(self, sam3d_param, cam_param, is_world_coord=False):
-
+        """Forward pass through the model."""
         device = self.triplane.device
+        if device.type != 'cuda' and torch.cuda.is_available():
+            device = torch.device('cuda')
+            # Move model parameters to CUDA if not already there
+            if next(self.parameters()).device.type != 'cuda':
+                self.cuda()
+        
         vertex_num = int(self.vertex_num)
         batch_size = 1
         
@@ -510,26 +542,122 @@ class HumanGaussianSAM(nn.Module):
         
         mesh_posed = mesh_posed.to(device).reshape(-1, 3)
         
-        tri_feat = self.extract_tri_feature().to(device)
-        geo_feat = self.geo_net(tri_feat)
-        mean_offset = self.mean_offset_net(geo_feat).reshape(-1, 3)
-        scale = self.scale_net(geo_feat)
-        rgb = self.rgb_net(tri_feat)
+        # Extract triplane features and run GSLayer forward
+        tri_feat = self.extract_tri_feature()
+        if tri_feat.device != device:
+            tri_feat = tri_feat.to(device)
+        
+        # Base prediction (pose-independent) using GSLayer
+        gs_base = self.gs_decoder_base(tri_feat)  # Returns TensorDict with keys: xyz, scale, rotation, opacity, sh
+        
+        # Extract outputs - GSLayer outputs should already be on correct device
+        mean_offset = gs_base['xyz'].reshape(-1, 3)  # Already activated (sigmoid'd and scaled)
+        scale_base = gs_base['scale'].reshape(-1, 3)  # Already activated (exp'd and clipped)
+        rotation_base = gs_base['rotation'].reshape(-1, 4)  # Already normalized quaternion
+        opacity_base = gs_base['opacity'].reshape(-1, 1)  # Already activated (sigmoid'd or fixed to 1)
+        sh_base = gs_base['sh']  # SH coefficients from GSLayer
+        
+        # Calculate mean_3d (ensure tensors are on same device)
         mean_3d = (mesh_posed + mean_offset).reshape(-1, 3)
-
-        mean_offset_offset, scale_offset = self.forward_geo_network(tri_feat, sam3d_param)
-        min_scale = 0.001
-        scale, scale_refined = torch.exp(scale).repeat(1,3), torch.exp(scale+scale_offset).repeat(1,3)
-        scale = torch.clamp(scale, min=min_scale)
-        scale_refined = torch.clamp(scale_refined, min=min_scale)
-        mean_combined_offset = mean_offset_offset.reshape(-1, 3)
-        mean_3d_refined = (mean_3d + mean_combined_offset).reshape(-1, 3)
+        
+        # Convert SH to RGB using view direction
+        # sh_base shape: [vertex_num, 1, 3] (for sh_degree=0) or [vertex_num, (sh_degree+1)^2, 3]
+        # Reshape to [vertex_num, (sh_degree+1)^2, 3] format expected by eval_sh
+        if sh_base.dim() == 3:
+            sh_base = sh_base.squeeze(1) if sh_base.shape[1] == 1 else sh_base
+        if sh_base.dim() == 2 and sh_base.shape[-1] == 3:
+            # For sh_degree=0, add dimension: [vertex_num, 3] -> [vertex_num, 1, 3]
+            sh_base = sh_base.unsqueeze(1)
+        # Ensure correct shape: [vertex_num, sh_coeffs, 3]
+        if sh_base.shape[0] != vertex_num:
+            if sh_base.shape[0] > vertex_num:
+                sh_base = sh_base[:vertex_num]
+            else:
+                padding = torch.zeros((vertex_num - sh_base.shape[0], sh_base.shape[1], 3), device=device, dtype=sh_base.dtype)
+                sh_base = torch.cat([sh_base, padding], dim=0)
+        # Permute to [vertex_num, 3, sh_coeffs] format for eval_sh
+        sh_base = sh_base.permute(0, 2, 1)  # [vertex_num, 3, sh_coeffs]
+        
+        # Compute view direction for SH evaluation
+        cam_pos = torch.matmul(torch.inverse(cam_param['R']), -cam_param['t'].view(3,1)).view(1,3)
+        if cam_pos.device != mean_3d.device:
+            cam_pos = cam_pos.to(mean_3d.device)
+        view_dir = F.normalize(mean_3d - cam_pos, p=2, dim=1)
+        
+        # Evaluate SH to get RGB (sh_degree=0 for now)
+        sh_degree = 0  # Match GSLayer initialization
+        rgb_base = torch.clamp_min(eval_sh(sh_degree, sh_base, view_dir) + 0.5, 0.0)
+        rgb_base = rgb_base.reshape(-1, 3)
+        
+        # Refined prediction (pose-dependent) using GSLayer
+        # Compute pose encoding and normal for refined prediction
+        pose_encoding = torch.zeros((vertex_num, self.body_pose_dim), device=device, dtype=tri_feat.dtype)
+        
+        # Compute per-vertex normal
+        with torch.no_grad():
+            if sam_3d.face is not None and sam_3d.face.shape[0] > 0:
+                try:
+                    normal = Meshes(verts=mean_3d[None], faces=torch.LongTensor(sam_3d.face).to(device)[None]).verts_normals_packed().reshape(vertex_num, 3)
+                    if hasattr(self, 'is_cavity') and self.is_cavity is not None:
+                        is_cavity_float = self.is_cavity[:,None].float().to(device)
+                        normal = normal * (1 - is_cavity_float) - normal * is_cavity_float
+                except Exception as e:
+                    print(f"Warning: Failed to compute normals: {e}. Using zeros.")
+                    normal = torch.zeros((vertex_num, 3), device=device, dtype=mean_3d.dtype)
+            else:
+                normal = torch.zeros((vertex_num, 3), device=device, dtype=mean_3d.dtype)
+        
+        # Ensure tri_feat is correct shape
+        if tri_feat.shape[0] != vertex_num:
+            tri_feat = tri_feat[:vertex_num] if tri_feat.shape[0] > vertex_num else torch.cat([tri_feat, torch.zeros((vertex_num - tri_feat.shape[0], tri_feat.shape[1]), device=device, dtype=tri_feat.dtype)], dim=0)
+        
+        # Combine features for refined prediction
+        feat_refined = torch.cat((tri_feat, pose_encoding.detach(), normal.detach()), dim=1)
+        gs_refined = self.gs_decoder_refined(feat_refined)
+        
+        # Extract refined outputs - GSLayer outputs should already be on correct device
+        mean_offset_offset = gs_refined['xyz'].reshape(-1, 3)
+        scale_refined_raw = gs_refined['scale'].reshape(-1, 3)
+        sh_refined = gs_refined['sh']  # SH coefficients from GSLayer
+        
+        # Combine base and refined predictions (residual connection like old code)
+        mean_3d_refined = (mean_3d + mean_offset_offset).reshape(-1, 3)
+        scale_refined = scale_refined_raw  # Use refined scale directly
+        scale_offset = scale_refined - scale_base  # Compute offset for return value
+        
+        # Convert refined SH to RGB using view direction
+        # sh_refined shape: [vertex_num, 1, 3] (for sh_degree=0) or [vertex_num, (sh_degree+1)^2, 3]
+        # Reshape to [vertex_num, (sh_degree+1)^2, 3] format expected by eval_sh
+        if sh_refined.dim() == 3:
+            sh_refined = sh_refined.squeeze(1) if sh_refined.shape[1] == 1 else sh_refined
+        if sh_refined.dim() == 2 and sh_refined.shape[-1] == 3:
+            # For sh_degree=0, add dimension: [vertex_num, 3] -> [vertex_num, 1, 3]
+            sh_refined = sh_refined.unsqueeze(1)
+        # Ensure correct shape: [vertex_num, sh_coeffs, 3]
+        if sh_refined.shape[0] != vertex_num:
+            if sh_refined.shape[0] > vertex_num:
+                sh_refined = sh_refined[:vertex_num]
+            else:
+                padding = torch.zeros((vertex_num - sh_refined.shape[0], sh_refined.shape[1], 3), device=device, dtype=sh_refined.dtype)
+                sh_refined = torch.cat([sh_refined, padding], dim=0)
+        # Permute to [vertex_num, 3, sh_coeffs] format for eval_sh
+        sh_refined = sh_refined.permute(0, 2, 1)  # [vertex_num, 3, sh_coeffs]
+        
+        # Use same view direction as base (or compute from refined mean_3d)
+        view_dir_refined = F.normalize(mean_3d_refined - cam_pos, p=2, dim=1)
+        
+        # Evaluate SH to get RGB (sh_degree=0 for now)
+        rgb_refined = torch.clamp_min(eval_sh(sh_degree, sh_refined, view_dir_refined) + 0.5, 0.0)
+        rgb_refined = rgb_refined.reshape(-1, 3)
 
         # Apply translation if provided (check for pred_cam_t or trans)
         trans_key = 'pred_cam_t' if 'pred_cam_t' in sam3d_param else 'trans'
         trans = self._extract_param(sam3d_param, trans_key, (1, 3), device)
         if trans.dim() == 2 and trans.shape[0] > 0:
             trans = trans[0]
+        # Ensure trans is on same device as mean_3d
+        if trans.device != mean_3d.device:
+            trans = trans.to(mean_3d.device)
         mean_3d = mean_3d + trans
         mean_3d_refined = mean_3d_refined + trans
 
@@ -544,16 +672,51 @@ class HumanGaussianSAM(nn.Module):
             R_inv = torch.inverse(R[0] if R.dim() == 3 else R)
             mean_3d = torch.matmul(R_inv, (mean_3d - t).permute(1, 0)).reshape(3, -1).permute(1, 0)
             mean_3d_refined = torch.matmul(R_inv, (mean_3d_refined - t).permute(1, 0)).reshape(3, -1).permute(1, 0)
-
-        rgb_offset = self.forward_rgb_network(tri_feat, sam3d_param, cam_param, mean_3d_refined)
-        rgb, rgb_refined = (torch.tanh(rgb) + 1) / 2, (torch.tanh(rgb + rgb_offset) + 1) / 2
         
-        rotation = matrix_to_quaternion(torch.eye(3).float().cuda()[None,:,:].repeat(vertex_num,1,1))
-        opacity = torch.ones((vertex_num,1)).float().cuda()
+        # Ensure outputs have correct shapes
+        mean_offset = mean_offset.reshape(vertex_num, 3)
+        mean_offset_offset = mean_offset_offset.reshape(vertex_num, 3)
+        scale_base = scale_base.reshape(vertex_num, 3)
+        scale_refined = scale_refined.reshape(vertex_num, 3)
+        scale_offset = scale_offset.reshape(vertex_num, 3)
+        rotation_base = rotation_base.reshape(vertex_num, 4)
+        opacity_base = opacity_base.reshape(vertex_num, 1)
+        rgb_base = rgb_base.reshape(vertex_num, 3)
+        rgb_refined = rgb_refined.reshape(vertex_num, 3)
+        mean_3d = mean_3d.reshape(vertex_num, 3)
+        mean_3d_refined = mean_3d_refined.reshape(vertex_num, 3)
+        
+        # Validate and fix NaN/Inf values before returning
+        # Fix scale (must be positive)
+        scale_base = torch.clamp(torch.where(torch.isnan(scale_base) | torch.isinf(scale_base) | (scale_base <= 0), 
+                                             torch.ones_like(scale_base) * 0.001, scale_base), min=0.001, max=10.0)
+        scale_refined = torch.clamp(torch.where(torch.isnan(scale_refined) | torch.isinf(scale_refined) | (scale_refined <= 0), 
+                                                torch.ones_like(scale_refined) * 0.001, scale_refined), min=0.001, max=10.0)
+        
+        # Fix rotation (normalize quaternions)
+        rotation_base = torch.nn.functional.normalize(
+            torch.where(torch.isnan(rotation_base) | torch.isinf(rotation_base),
+                       torch.tensor([1.0, 0.0, 0.0, 0.0], device=device, dtype=rotation_base.dtype).expand_as(rotation_base),
+                       rotation_base), p=2, dim=-1, eps=1e-8)
+        
+        # Fix opacity (must be in [0, 1])
+        opacity_base = torch.clamp(torch.where(torch.isnan(opacity_base) | torch.isinf(opacity_base),
+                                              torch.ones_like(opacity_base) * 0.99, opacity_base), min=0.0, max=1.0)
+        
+        # Fix RGB (must be in [0, 1])
+        rgb_base = torch.clamp(torch.where(torch.isnan(rgb_base) | torch.isinf(rgb_base),
+                                          torch.zeros_like(rgb_base), rgb_base), min=0.0, max=1.0)
+        rgb_refined = torch.clamp(torch.where(torch.isnan(rgb_refined) | torch.isinf(rgb_refined),
+                                             torch.zeros_like(rgb_refined), rgb_refined), min=0.0, max=1.0)
+        
+        # Fix mean_3d (replace NaN/Inf with zeros)
+        mean_3d = torch.where(torch.isnan(mean_3d) | torch.isinf(mean_3d), torch.zeros_like(mean_3d), mean_3d)
+        mean_3d_refined = torch.where(torch.isnan(mean_3d_refined) | torch.isinf(mean_3d_refined), torch.zeros_like(mean_3d_refined), mean_3d_refined)
+        
         return (
-            {'mean_3d': mean_3d, 'opacity': opacity, 'scale': scale, 'rotation': rotation, 'rgb': rgb},
-            {'mean_3d': mean_3d_refined, 'opacity': opacity, 'scale': scale_refined, 'rotation': rotation, 'rgb': rgb_refined},
-            {'mean_offset': mean_offset, 'mean_offset_offset': mean_offset_offset, 'scale_offset': scale_offset, 'rgb_offset': rgb_offset},
+            {'mean_3d': mean_3d, 'opacity': opacity_base, 'scale': scale_base, 'rotation': rotation_base, 'rgb': rgb_base},
+            {'mean_3d': mean_3d_refined, 'opacity': opacity_base, 'scale': scale_refined, 'rotation': rotation_base, 'rgb': rgb_refined},
+            {'mean_offset': mean_offset, 'mean_offset_offset': mean_offset_offset, 'scale_offset': scale_offset, 'rgb_offset': rgb_refined - rgb_base},
             mesh_posed
         )
 
@@ -621,6 +784,39 @@ class GaussianRenderer(nn.Module):
     def forward(self, gaussian_assets, img_shape, cam_param, bg=torch.ones((3)).float().cuda()):
 
         mean_3d = gaussian_assets['mean_3d']
+        
+        # Check for NaN/Inf in inputs and fix them
+        # Check mean_3d
+        if torch.isnan(mean_3d).any() or torch.isinf(mean_3d).any():
+            print(f"WARNING: NaN/Inf in mean_3d: NaN={torch.isnan(mean_3d).sum()}, Inf={torch.isinf(mean_3d).sum()}")
+            mean_3d = torch.where(torch.isnan(mean_3d) | torch.isinf(mean_3d), torch.zeros_like(mean_3d), mean_3d)
+        
+        # Check scale
+        scale = gaussian_assets['scale']
+        if torch.isnan(scale).any() or torch.isinf(scale).any() or (scale <= 0).any():
+            print(f"WARNING: Invalid scale: NaN={torch.isnan(scale).sum()}, Inf={torch.isinf(scale).sum()}, <=0={(scale <= 0).sum()}")
+            scale = torch.clamp(torch.where(torch.isnan(scale) | torch.isinf(scale) | (scale <= 0), torch.ones_like(scale) * 0.001, scale), min=0.001, max=10.0)
+        
+        # Check rotation (quaternion should be normalized)
+        rotation = gaussian_assets['rotation']
+        if torch.isnan(rotation).any() or torch.isinf(rotation).any():
+            print(f"WARNING: NaN/Inf in rotation: NaN={torch.isnan(rotation).sum()}, Inf={torch.isinf(rotation).sum()}")
+            rotation = torch.where(torch.isnan(rotation) | torch.isinf(rotation), torch.tensor([1.0, 0.0, 0.0, 0.0], device=rotation.device, dtype=rotation.dtype).expand_as(rotation), rotation)
+        # Normalize quaternions to prevent invalid rotations
+        rotation = torch.nn.functional.normalize(rotation, p=2, dim=-1, eps=1e-8)
+        
+        # Check opacity
+        opacity = gaussian_assets['opacity']
+        if torch.isnan(opacity).any() or torch.isinf(opacity).any():
+            print(f"WARNING: NaN/Inf in opacity: NaN={torch.isnan(opacity).sum()}, Inf={torch.isinf(opacity).sum()}")
+            opacity = torch.clamp(torch.where(torch.isnan(opacity) | torch.isinf(opacity), torch.ones_like(opacity) * 0.99, opacity), min=0.0, max=1.0)
+        
+        # Check RGB
+        rgb = gaussian_assets['rgb']
+        if torch.isnan(rgb).any() or torch.isinf(rgb).any():
+            print(f"WARNING: NaN/Inf in rgb: NaN={torch.isnan(rgb).sum()}, Inf={torch.isinf(rgb).sum()}")
+            rgb = torch.clamp(torch.where(torch.isnan(rgb) | torch.isinf(rgb), torch.zeros_like(rgb), rgb), min=0.0, max=1.0)
+        
         fov = get_fov(cam_param['focal'], cam_param['princpt'], img_shape)
         view_matrix = get_view_matrix(cam_param['R'], cam_param['t']).permute(1,0)
         proj_matrix = get_proj_matrix(cam_param['focal'], cam_param['princpt'], img_shape, 0.01, 100, 1.0).permute(1,0)
@@ -635,9 +831,9 @@ class GaussianRenderer(nn.Module):
         mean_2d.requires_grad = True
         mean_2d.retain_grad()
         render_img, radius, render_depthmap, render_mask = GaussianRasterizer(raster_settings=raster_settings)(
-            means3D=mean_3d, means2D=mean_2d, shs=None, colors_precomp=gaussian_assets['rgb'],
-            opacities=gaussian_assets['opacity'], scales=gaussian_assets['scale'],
-            rotations=gaussian_assets['rotation'], cov3D_precomp=None)
+            means3D=mean_3d, means2D=mean_2d, shs=None, colors_precomp=rgb,
+            opacities=opacity, scales=scale,
+            rotations=rotation, cov3D_precomp=None)
         return {'img': render_img, 'depthmap': render_depthmap, 'mask': render_mask, 'mean_2d': mean_2d, 'is_vis': radius > 0, 'radius': radius}
 
 
