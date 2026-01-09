@@ -8,7 +8,7 @@ class Config:
     ## shape
     triplane_shape_3d = (2, 2, 2)
     triplane_face_shape_3d = (0.3, 0.3, 0.3)
-    triplane_shape = (32, 128, 128)
+    triplane_shape = (256, 128, 128)  # Changed from 32 to 256 to match F4DHuman architecture
   
     ## train
     lr = 1e-3 

@@ -8,6 +8,8 @@ def parse_args():
     parser.add_argument('--subject_id', type=str, dest='subject_id')
     parser.add_argument('--fit_pose_to_test', dest='fit_pose_to_test', action='store_true')
     parser.add_argument('--continue', dest='continue_train', action='store_true')
+    parser.add_argument('--triplane_checkpoint', type=str, default=None, help='Path to triplane checkpoint (.pth)')
+    parser.add_argument('--gslayer_checkpoint', type=str, default=None, help='Path to GSLayer checkpoint (.pth)')
 
     args = parser.parse_args()
     assert args.subject_id, "Please set subject ID"
@@ -20,6 +22,19 @@ def main():
     trainer = Trainer()
     trainer._make_batch_generator()
     trainer._make_model()
+    
+    # Load pretrained checkpoints if provided
+    if args.triplane_checkpoint or args.gslayer_checkpoint:
+        if trainer.model is not None and hasattr(trainer.model.module, 'human_gaussian'):
+            print(f"Loading pretrained checkpoints...")
+            print(f"  Triplane: {args.triplane_checkpoint}")
+            print(f"  GSLayer: {args.gslayer_checkpoint}")
+            trainer.model.module.human_gaussian.load_pretrained_checkpoints(
+                triplane_path=args.triplane_checkpoint,
+                gslayer_checkpoint_path=args.gslayer_checkpoint
+            )
+        else:
+            print("Warning: Model not initialized yet or human_gaussian not found, cannot load checkpoints.")
     
     for epoch in range(trainer.start_epoch, cfg.end_epoch):
         trainer.tot_timer.tic()
