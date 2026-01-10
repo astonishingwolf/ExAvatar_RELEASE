@@ -168,3 +168,35 @@ def eval_sh(deg, sh, dirs):
 
 def RGB2SH(rgb):
     return (rgb - 0.5) / C0
+
+def SH2RGB(sh):
+    """Convert SH coefficients (degree 0, DC component) back to RGB.
+    
+    Args:
+        sh: SH coefficients [..., 3] or [..., 1, 3] for sh_degree=0
+            For sh_degree=0, only the DC component (first coefficient) is used
+        
+    Returns:
+        RGB values in [0, 1] range [..., 3]
+    """
+    # For sh_degree=0, SH to RGB conversion: RGB = SH[0] * C0 + 0.5
+    # This is the inverse of RGB2SH: RGB2SH(rgb) = (rgb - 0.5) / C0
+    
+    # Extract DC component (first SH coefficient) for sh_degree=0
+    if sh.dim() > 1:
+        # If shape is [..., 1, 3], extract the DC component
+        if sh.shape[-2] == 1:
+            # Squeeze the SH coefficient dimension: [..., 1, 3] -> [..., 3]
+            sh_dc = sh.squeeze(-2)
+        elif sh.shape[-1] == 3:
+            # Already in [..., 3] format, use as is
+            sh_dc = sh
+        else:
+            # Take first coefficient: [..., (sh_degree+1)^2, 3] -> [..., 3]
+            sh_dc = sh[..., 0, :]
+    else:
+        sh_dc = sh
+    
+    # Convert DC component to RGB: RGB = SH_DC * C0 + 0.5
+    rgb = sh_dc * C0 + 0.5
+    return rgb

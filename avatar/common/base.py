@@ -168,6 +168,8 @@ class Tester(Base):
     def __init__(self, test_epoch):
         super(Tester, self).__init__(log_name = 'test_logs.txt')
         self.test_epoch = int(test_epoch)
+        self.sam3d_params = None
+        self.avg_shape_param = None
 
     def _make_batch_generator(self):
         # data load and construct batch generator
@@ -190,8 +192,8 @@ class Tester(Base):
         # prepare network
         self.logger.info("Creating graph...")
         # Use sam3d_params (SAM 3D Body parameters)
-        params = self.sam3d_params
-        avg_shape_param = self.avg_shape_param
+        params = getattr(self, 'sam3d_params', None)
+        avg_shape_param = getattr(self, 'avg_shape_param', None)
         model = get_model(None, None, scene_point_num, params, avg_shape_param)
         model = DataParallel(model).cuda()
         model.module.load_state_dict(ckpt['network'], strict=False)

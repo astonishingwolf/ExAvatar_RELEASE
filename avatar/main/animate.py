@@ -16,6 +16,7 @@ def parse_args():
     parser.add_argument('--subject_id', type=str, dest='subject_id')
     parser.add_argument('--test_epoch', type=str, dest='test_epoch')
     parser.add_argument('--motion_path', type=str, dest='motion_path')
+    parser.add_argument('--output_dir', type=str, default=None, help='Output directory for rendered results. Will create output_dir/subject_id/mhr_results_output/ structure.')
     args = parser.parse_args()
 
     assert args.subject_id, "Please set subject ID"
@@ -26,7 +27,7 @@ def parse_args():
 def main():
     # argument parse and create log
     args = parse_args()
-    cfg.set_args(args.subject_id)
+    cfg.set_args(args.subject_id, output_dir=args.output_dir)
 
     tester = Tester(args.test_epoch)
 
@@ -115,18 +116,34 @@ def main():
                 if sam3d_output:
                     sam3d_params[frame_idx] = sam3d_output
             
-            print(f"Loaded SAM 3D parameters for {len(sam3d_params)} frames")
+            print(f"Loaded SAM 3D parameters for {len(sam3d_params)} frames")            
+            shape_params_list = []
+            for frame_idx, frame_data in sam3d_params.items():
+                if 'shape_params' in frame_data:
+                    shape_params = frame_data['shape_params']
+                    if isinstance(shape_params, np.ndarray):
+                        shape_params_list.append(shape_params)
+            
+            avg_shape_param = None
+            if len(shape_params_list) > 0:
+                avg_shape_param_np = np.mean(shape_params_list, axis=0)
+                avg_shape_param = torch.FloatTensor(avg_shape_param_np)
+                print(f"Calculated average shape_param from {len(shape_params_list)} frames, shape: {avg_shape_param.shape}")
         except Exception as e:
             print(f"Error loading SAM 3D results: {e}")
             import traceback
             traceback.print_exc()
             if is_pth_file:
                 raise  # If pth file was explicitly provided, raise error
+            sam3d_params = {}
+            avg_shape_param = None
     else:
         if is_pth_file:
             raise RuntimeError(f"PTH file not found: {sam3d_results_path}")
         print(f"Warning: SAM 3D results file not found at {sam3d_results_path}")
         print("Will try to load from motion_path if available.")
+        sam3d_params = {}
+        avg_shape_param = None
     
     # Set SAM 3D identity info from loaded parameters
     if sam_3d is not None and len(sam3d_params) > 0:
@@ -139,12 +156,16 @@ def main():
             if shape_param.dim() == 1:
                 shape_param = shape_param.unsqueeze(0)
         
-        if hasattr(sam_3d, 'set_id_info'):
+        if hasattr(sam_3d, 'set_id_info_MHR'):
+            sam_3d.set_id_info_MHR(shape_param=shape_param, face_offset=None, joint_offset=None)
+        elif hasattr(sam_3d, 'set_id_info'):
             sam_3d.set_id_info(shape_param=shape_param, face_offset=None, joint_offset=None)
         if shape_param is not None:
             sam_3d.shape_param = shape_param
     
+    # Set attributes on tester object (needed for _make_model)
     tester.sam3d_params = sam3d_params if len(sam3d_params) > 0 else None
+    tester.avg_shape_param = avg_shape_param
     tester._make_model()
 
     # Determine motion name and base directory
@@ -159,10 +180,21 @@ def main():
             motion_name = motion_path.split('/')[-1]
         base_dir = motion_path
     
-    # Create output directory for saving images
-    output_dir = osp.join('.', motion_name + '_output')
-    os.makedirs(output_dir, exist_ok=True)
-    print(f"Saving output video to: {motion_name}.mp4")
+    # Create output directory structure
+    if args.output_dir is not None:
+        # Use provided output_dir: output_dir/subject_id/mhr_results_output/
+        output_base = osp.abspath(args.output_dir)
+        subject_output_dir = osp.join(output_base, args.subject_id)
+        output_dir = osp.join(subject_output_dir, 'mhr_results_output')
+        video_output_path = osp.join(subject_output_dir, 'mhr_results.mp4')
+        os.makedirs(output_dir, exist_ok=True)
+    else:
+        # Use default: current directory with motion_name
+        output_dir = osp.join('.', motion_name + '_output')
+        video_output_path = osp.join('.', motion_name + '.mp4')
+        os.makedirs(output_dir, exist_ok=True)
+    
+    print(f"Saving output video to: {video_output_path}")
     print(f"Saving individual images to: {output_dir}/")
     
     # Get frame list from SAM 3D params
@@ -189,7 +221,7 @@ def main():
         dataset_img_path = osp.join('..', 'data', cfg.dataset, 'data', cfg.subject_id, 'frames', str(frame_idx_list[0]) + '.png')
         if osp.exists(dataset_img_path):
             render_shape = cv2.imread(dataset_img_path).shape[:2]
-    video_out = cv2.VideoWriter(motion_name + '.mp4', cv2.VideoWriter_fourcc(*'mp4v'), 30, (render_shape[1], render_shape[0]))
+    video_out = cv2.VideoWriter(video_output_path, cv2.VideoWriter_fourcc(*'mp4v'), 30, (render_shape[1], render_shape[0]))
     
     for frame_idx in tqdm(frame_idx_list):
         # Load camera parameters
@@ -293,7 +325,7 @@ def main():
         cv2.imwrite(osp.join(output_dir, f'{frame_idx:05d}.png'), out)
     
     video_out.release()
-    print(f"Animation complete! Video saved to: {motion_name}.mp4")
+    print(f"Animation complete! Video saved to: {video_output_path}")
     print(f"Individual frames saved to: {output_dir}/")
     
 if __name__ == "__main__":

@@ -348,10 +348,8 @@ class Model(nn.Module):
                              human_renders_refined, scene_human_renders_refined,
                              face_renders, face_renders_refined, data, cur_itr):
         """Save rendered images to test_check folder after every 100 iterations"""
-        save_root_path = 'test_check'
-        # Delete old folder if it exists, then create new one
-        if osp.exists(save_root_path):
-            shutil.rmtree(save_root_path)
+        save_root_path = cfg.test_check_dir
+        # Ensure directory exists
         os.makedirs(save_root_path, exist_ok=True)
         
         # Create subdirectory for this iteration checkpoint

@@ -16,10 +16,8 @@ from pytorch3d.transforms import matrix_to_rotation_6d, rotation_6d_to_matrix, m
 from pytorch3d.ops import knn_points
 from utils.transforms import eval_sh, RGB2SH, SH2RGB, get_fov, get_view_matrix, get_proj_matrix
 from utils.sam import sam_3d, SAM3D_CHECKPOINT_PATH, SAM3D_MHR_PATH
-try:
-    from sam_3d_body import SAM3DBodyEstimator
-except ImportError:
-    SAM3DBodyEstimator = None
+from sam_3d_body import SAM3DBodyEstimator
+
 from diff_gaussian_rasterization_depth import GaussianRasterizationSettings, GaussianRasterizer
 from nets.layer import make_linear_layers
 from pytorch3d.structures import Meshes
@@ -250,7 +248,7 @@ class HumanGaussianSAM(nn.Module):
         # Try to load model if not already loaded
         if sam_3d.model is None or sam_3d.model_cfg is None:
             checkpoint_path, mhr_path = self._find_checkpoint_paths()
-            sam_3d.load_model(checkpoint_path=checkpoint_path, mhr_path=mhr_path)
+            sam_3d.load_model_MHR(checkpoint_path=checkpoint_path, mhr_path=mhr_path)
             
             # Fallback to Hugging Face if local files not found
             if sam_3d.model is None or sam_3d.model_cfg is None:
@@ -264,13 +262,13 @@ class HumanGaussianSAM(nn.Module):
         tri_feat_dim = cfg.triplane_shape[0] * 3
         
         # GSLayer for base prediction (pose-independent)
-        # Match old scale activation: min=0.001, no max clamp (set clip_scaling to None or very large)
+        # Match F4DHuman architecture: n_layers=2 (input->hidden->output), input_dim=768 (256*3)
         self.gs_decoder_base = GSLayer(
-            in_channels=tri_feat_dim,
+            in_channels=tri_feat_dim,  # 768 = 256 * 3
             use_rgb=True,
-            n_layers=3,
+            n_layers=2,  # Changed from 3 to 2 to match F4DHuman (layers: 0=input->hidden, 2=hidden->output)
             hidden_channels=128,
-            clip_scaling=None,  # No max clamping to match old behavior
+            clip_scaling=0.2,  # Match F4DHuman's clip_scaling=0.2 to prevent overly large scales
             init_scaling=-5.0,
             init_density=0.99,
             sh_degree=0,
@@ -289,7 +287,7 @@ class HumanGaussianSAM(nn.Module):
         self.gs_decoder_refined = GSLayer(
             in_channels=refined_feat_dim,
             use_rgb=True,
-            n_layers=3,
+            n_layers=2,  # Changed from 3 to 2 to match F4DHuman architecture
             hidden_channels=128,
             clip_scaling=None,  # No max clamping to match old behavior
             init_scaling=-5.0,
@@ -304,7 +302,7 @@ class HumanGaussianSAM(nn.Module):
             use_fine_feat=False,
             do_initialize=True,
         )
-
+        # breakpoint()
         if avg_shape_param is not None:
             if isinstance(avg_shape_param, torch.Tensor):
                 init_shape = avg_shape_param.cuda()
@@ -313,10 +311,105 @@ class HumanGaussianSAM(nn.Module):
             if init_shape.dim() > 1:
                 init_shape = init_shape.flatten()
             self.shape_param = nn.Parameter(init_shape.float())
-            print(f"Initialized learnable shape_param from dataset average, shape: {self.shape_param.shape}")   
+        else:
+            num_shape_comps = self.mhr_head.num_shape_comps if hasattr(self.mhr_head, 'num_shape_comps') else 45
+            self.shape_param = nn.Parameter(torch.zeros(num_shape_comps).float().cuda())
             
         self.joint_offset = nn.Parameter(torch.zeros((sam_3d.joint_num, 3)).float().cuda())
         self.joint_offset.requires_grad = False  # Not optimizable, only used for loss computation
+
+    def load_pretrained_checkpoints(self, triplane_path, gslayer_checkpoint_path):
+        """Load pretrained triplane and GSLayer weights from checkpoints.
+        
+        Args:
+            triplane_path (str): Path to triplane checkpoint file (.pth) - expects shape [3, 256, 128, 128] or [1, 3, 256, 128, 128]
+            gslayer_checkpoint_path (str): Path to GSLayer checkpoint file (.pth) - expects keys 'triplane_head.gs_layer.*'
+        """
+        device = next(self.parameters()).device
+        expected_triplane_shape = (3, cfg.triplane_shape[0], cfg.triplane_shape[1], cfg.triplane_shape[2])  # [3, 256, 128, 128]
+        
+        # Load triplane checkpoint
+        if triplane_path is not None and triplane_path:
+            print(f"Loading triplane from {triplane_path}")
+            triplane_ckpt = torch.load(triplane_path, map_location=device, weights_only=False)
+            
+            # Extract triplane tensor
+            if isinstance(triplane_ckpt, dict):
+                triplane_data = triplane_ckpt.get('triplane', None)
+                if triplane_data is None:
+                    # Try to find any triplane key
+                    triplane_keys = [k for k in triplane_ckpt.keys() if 'triplane' in k and not isinstance(triplane_ckpt[k], dict)]
+                    if triplane_keys:
+                        triplane_data = triplane_ckpt[triplane_keys[0]]
+            else:
+                triplane_data = triplane_ckpt
+            
+            if triplane_data is None:
+                print("Warning: Could not find triplane data in checkpoint.")
+            else:
+                # Remove batch dimension if present: [1, 3, 256, 128, 128] -> [3, 256, 128, 128]
+                if triplane_data.dim() == 5 and triplane_data.shape[0] == 1:
+                    triplane_data = triplane_data.squeeze(0)
+                
+                # Verify shape matches expected
+                if triplane_data.shape != expected_triplane_shape:
+                    raise ValueError(
+                        f"Triplane shape mismatch: got {triplane_data.shape}, expected {expected_triplane_shape}. "
+                        f"Please ensure checkpoint triplane has shape {expected_triplane_shape}"
+                    )
+                
+                # Load into model
+                with torch.no_grad():
+                    self.triplane.data = triplane_data.float()
+                print(f"Successfully loaded triplane with shape {self.triplane.shape}")
+        else:
+            print("No triplane checkpoint path provided, using random initialization.")
+        
+        # Load GSLayer checkpoint
+        if gslayer_checkpoint_path is not None and gslayer_checkpoint_path:
+            print(f"Loading GSLayer weights from {gslayer_checkpoint_path}")
+            gslayer_ckpt = torch.load(gslayer_checkpoint_path, map_location=device, weights_only=False)
+            
+            if not isinstance(gslayer_ckpt, dict):
+                print("Warning: GSLayer checkpoint is not a dictionary, skipping.")
+                return
+
+            gslayer_state_dict = {}
+            for key, value in gslayer_ckpt.items():
+                # Handle two possible key formats:
+                # 1. 'triplane_head.gs_layer.out_layers.*' -> 'out_layers.*'
+                # 2. 'gs_layer.out_layers.*' -> 'out_layers.*'
+                if 'triplane_head.gs_layer.out_layers' in key:
+                    # Remove 'triplane_head.gs_layer.' prefix to get relative key
+                    new_key = key.replace('triplane_head.gs_layer.', '')
+                    gslayer_state_dict[new_key] = value
+                elif 'gs_layer.out_layers' in key:
+                    # Remove 'gs_layer.' prefix to get relative key
+                    new_key = key.replace('gs_layer.', '')
+                    gslayer_state_dict[new_key] = value
+            
+            if gslayer_state_dict:
+                model_keys = set(self.gs_decoder_base.state_dict().keys())
+                ckpt_keys = set(gslayer_state_dict.keys())
+                
+                print(f"Model has {len(model_keys)} keys, checkpoint has {len(ckpt_keys)} keys")
+                print(f"Matching keys: {len(model_keys & ckpt_keys)}")
+                
+                missing_keys, unexpected_keys = self.gs_decoder_base.load_state_dict(gslayer_state_dict, strict=False)
+                
+                loaded_count = len(gslayer_state_dict) - len(missing_keys)
+                print(f"Successfully loaded {loaded_count}/{len(gslayer_state_dict)} GSLayer weights into gs_decoder_base.")
+                
+                if missing_keys:
+                    print(f"Missing keys ({len(missing_keys)}): {list(missing_keys)[:5]}{'...' if len(missing_keys) > 5 else ''}")
+                    # Show sample model keys for comparison
+                    print(f"Sample model keys: {list(model_keys)[:3]}")
+                if unexpected_keys:
+                    print(f"Unexpected keys ({len(unexpected_keys)}): {list(unexpected_keys)[:5]}{'...' if len(unexpected_keys) > 5 else ''}")
+            else:
+                print("Warning: No GSLayer weights found in checkpoint (expected keys with 'triplane_head.gs_layer.out_layers' or 'gs_layer.out_layers').")
+        else:
+            print("No GSLayer checkpoint path provided, using random initialization.")
 
     def _find_checkpoint_paths(self):
 
@@ -422,13 +515,22 @@ class HumanGaussianSAM(nn.Module):
 
         if sam_3d.vertex_num is None:
             raise RuntimeError("SAM 3D vertex_num not initialized.")
-        vertex_num = sam_3d.vertex_num
         
         # Get actual mesh vertices for triplane feature extraction
         # This is critical - pos_enc_mesh must contain real vertex positions, not zeros!
         mesh_neutral_pose, _, _, _ = self.get_neutral_pose_human(use_id_info=True)
         device = mesh_neutral_pose.device if hasattr(mesh_neutral_pose, 'device') else torch.device('cuda')
         pos_enc_mesh = mesh_neutral_pose.to(device).reshape(-1, 3)
+        
+        # CRITICAL: Ensure vertex_num matches actual mesh vertices
+        # F4DHuman uses 18439 vertices (MHR mesh), not 10475 (SMPL-X)
+        actual_vertex_num = pos_enc_mesh.shape[0]
+        if sam_3d.vertex_num != actual_vertex_num:
+            print(f"Warning: sam_3d.vertex_num ({sam_3d.vertex_num}) != actual mesh vertices ({actual_vertex_num})")
+            print(f"Updating vertex_num to match actual mesh: {actual_vertex_num}")
+            sam_3d.vertex_num = actual_vertex_num
+        
+        vertex_num = sam_3d.vertex_num
 
         self.register_buffer('pos_enc_mesh', pos_enc_mesh.float().cuda())
         self.register_buffer('skinning_weight', torch.cat([torch.ones((vertex_num, 1)), torch.zeros((vertex_num, sam_3d.joint_num-1))], dim=1).float().cuda())
@@ -721,14 +823,17 @@ class HumanGaussianSAM(nn.Module):
         )
 
     def extract_tri_feature(self):
-
+        """Extract triplane features at query points (mesh vertices).
+        Matches F4DHuman's triplane sampling with align_corners=True.
+        """
         device = self.triplane.device
         xyz = (self.pos_enc_mesh.to(device) - torch.mean(self.pos_enc_mesh.to(device), 0)[None,:])
         x, y, z = xyz[:,0]/(cfg.triplane_shape_3d[0]/2), xyz[:,1]/(cfg.triplane_shape_3d[1]/2), xyz[:,2]/(cfg.triplane_shape_3d[2]/2)
         xy, xz, yz = torch.stack((x,y),1), torch.stack((x,z),1), torch.stack((y,z),1)
-        feat_xy = F.grid_sample(self.triplane[0,None,:,:,:], xy[None,:,None,:])[0,:,:,0]
-        feat_xz = F.grid_sample(self.triplane[1,None,:,:,:], xz[None,:,None,:])[0,:,:,0]
-        feat_yz = F.grid_sample(self.triplane[2,None,:,:,:], yz[None,:,None,:])[0,:,:,0]
+        # Use align_corners=True to match F4DHuman's triplane sampling
+        feat_xy = F.grid_sample(self.triplane[0,None,:,:,:], xy[None,:,None,:], mode='bilinear', padding_mode='border', align_corners=True)[0,:,:,0]
+        feat_xz = F.grid_sample(self.triplane[1,None,:,:,:], xz[None,:,None,:], mode='bilinear', padding_mode='border', align_corners=True)[0,:,:,0]
+        feat_yz = F.grid_sample(self.triplane[2,None,:,:,:], yz[None,:,None,:], mode='bilinear', padding_mode='border', align_corners=True)[0,:,:,0]
         return torch.cat((feat_xy, feat_xz, feat_yz)).permute(1,0)
 
     def forward_geo_network(self, tri_feat, sam3d_param):
@@ -792,10 +897,17 @@ class GaussianRenderer(nn.Module):
             mean_3d = torch.where(torch.isnan(mean_3d) | torch.isinf(mean_3d), torch.zeros_like(mean_3d), mean_3d)
         
         # Check scale
+        # F4DHuman uses clip_scaling=0.2 in GSLayer, so scales should be in [1e-5, 0.2] range
+        # If scales are too small (< 0.01), Gaussians appear as discrete points
+        # If scales are too large, they consume too much GPU memory
         scale = gaussian_assets['scale']
         if torch.isnan(scale).any() or torch.isinf(scale).any() or (scale <= 0).any():
             print(f"WARNING: Invalid scale: NaN={torch.isnan(scale).sum()}, Inf={torch.isinf(scale).sum()}, <=0={(scale <= 0).sum()}")
-            scale = torch.clamp(torch.where(torch.isnan(scale) | torch.isinf(scale) | (scale <= 0), torch.ones_like(scale) * 0.001, scale), min=0.001, max=10.0)
+            scale = torch.clamp(torch.where(torch.isnan(scale) | torch.isinf(scale) | (scale <= 0), torch.ones_like(scale) * 0.01, scale), min=0.001, max=10.0)
+        
+        # Ensure scales are reasonable for rendering (not too small to avoid discrete points)
+        # F4DHuman typically has scales in [0.01, 0.2] range after clip_scaling
+        scale = torch.clamp(scale, min=0.01, max=0.2)
         
         # Check rotation (quaternion should be normalized)
         rotation = gaussian_assets['rotation']

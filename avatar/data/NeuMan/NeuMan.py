@@ -14,8 +14,8 @@ import json
 class NeuMan(torch.utils.data.Dataset):
     def __init__(self, transform, data_split):
         self.data_split = data_split
-        # Use the specified data path: /data1/datasets/NeuMan/preprocessed/NeuMan/jogging
-        self.root_path = '/data1/datasets/NeuMan/preprocessed/NeuMan/jogging'
+        # Use subject_id from config to construct the data path
+        self.root_path = osp.join('/data1/datasets/NeuMan/preprocessed/NeuMan', cfg.subject_id)
         self.transform = transform
         self.cam_params, self.img_paths, self.mask_paths, self.kpts, self.sam3d_params, self.scene, self.frame_idx_list = self.load_data()
         self.load_id_info()
@@ -83,7 +83,7 @@ class NeuMan(torch.utils.data.Dataset):
         sam3d_params = {}
         sam3d_results_path = osp.join(self.root_path, 'sam3d', 'mhr_results.pth')
         
-        if osp.exists(sam3d_results_path):
+        if sam3d_results_path and osp.exists(sam3d_results_path):
             print(f"Loading SAM 3D results from {sam3d_results_path}")
             try:
                 # Load with memory mapping if possible to reduce memory usage
@@ -284,7 +284,7 @@ class NeuMan(torch.utils.data.Dataset):
                     # Fallback: try to load model to get default mesh info
                     try:
                         if sam_3d.estimator is None:
-                            sam_3d.load_model()
+                            sam_3d.load_model_MHR()
                         # If model loaded but vertex_num still None, use default
                         if sam_3d.vertex_num is None:
                             sam_3d.vertex_num = 10475  # Default SAM 3D vertex count
@@ -300,7 +300,7 @@ class NeuMan(torch.utils.data.Dataset):
                     # Try to load model to get face info, but don't fail if it doesn't work
                     try:
                         if sam_3d.estimator is None:
-                            sam_3d.load_model()
+                            sam_3d.load_model_MHR()
                         if hasattr(sam_3d, 'model') and sam_3d.model is not None:
                             if hasattr(sam_3d.model, 'head_pose') and hasattr(sam_3d.model.head_pose, 'faces'):
                                 sam_3d.faces = sam_3d.model.head_pose.faces.cpu().numpy()

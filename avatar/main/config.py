@@ -57,23 +57,41 @@ class Config:
     result_dir = osp.join(output_dir, 'result')
     human_model_path = osp.join('..', 'common', 'utils', 'human_model_files')
 
-    def set_args(self, subject_id, fit_pose_to_test=False, continue_train=False):
+    def set_args(self, subject_id, fit_pose_to_test=False, continue_train=False, output_dir=None):
         self.subject_id = subject_id
         self.fit_pose_to_test = fit_pose_to_test
         self.continue_train = continue_train
+        
+        # Set learning rate based on mode
         if self.fit_pose_to_test:
             self.smplx_param_lr = 1e-3
-            self.model_dir = osp.join(self.model_dir, subject_id + '_fit_pose_to_test')
-            self.result_dir = osp.join(self.result_dir, subject_id + '_fit_pose_to_test')
         else:
             self.smplx_param_lr = 1e-4
-            self.model_dir = osp.join(self.model_dir, subject_id)
-            self.result_dir = osp.join(self.result_dir, subject_id)
+        
+        # Override output_dir if provided
+        if output_dir is not None:
+            self.output_dir = osp.abspath(output_dir)
+            subject_output_dir = osp.join(self.output_dir, subject_id)
+            self.model_dir = osp.join(subject_output_dir, 'checkpoints')
+            self.result_dir = osp.join(subject_output_dir, 'result')
+            self.test_check_dir = osp.join(subject_output_dir, 'test_check')
+        else:
+            # Use default paths (old behavior)
+            if self.fit_pose_to_test:
+                suffix = '_fit_pose_to_test'
+            else:
+                suffix = ''
+            self.model_dir = osp.join(self.model_dir, subject_id + suffix)
+            self.result_dir = osp.join(self.result_dir, subject_id + suffix)
+            self.test_check_dir = osp.join(self.output_dir, subject_id + suffix, 'test_check')
+        
         os.makedirs(self.model_dir, exist_ok=True)
         # Delete old result_dir if it exists, then create new one
         if osp.exists(self.result_dir):
             shutil.rmtree(self.result_dir)
         os.makedirs(self.result_dir, exist_ok=True)
+        # Create test_check directory
+        os.makedirs(self.test_check_dir, exist_ok=True)
 
     def set_stage(self, itr):
         if itr < self.warmup_itr:

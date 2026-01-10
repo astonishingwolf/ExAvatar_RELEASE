@@ -211,7 +211,7 @@ class GSLayer(nn.Module):
                     v_ = self.opacity_activation(v)
 
             if k == "sh":
-                v_ = RGB2SH(self.rgb_activation(v))
+                    v_ = RGB2SH(self.rgb_activation(v))
 
             if k == "xyz":
                 # assume xyz is already activated
