@@ -128,6 +128,11 @@ class Trainer(Base):
             model = get_model(None, None, scene_point_num, params, avg_shape_param)
             model = DataParallel(model).cuda()
             model.module.load_state_dict(ckpt['network'], strict=False)
+            if hasattr(model.module, 'human_gaussian'):
+                if hasattr(model.module.human_gaussian, 'gs_decoder_base'):
+                    model.module.human_gaussian.gs_decoder_base.freeze_scale()
+                if hasattr(model.module.human_gaussian, 'gs_decoder_refined'):
+                    model.module.human_gaussian.gs_decoder_refined.freeze_scale()
         else:
             # Use sam3d_params (SAM 3D Body parameters)
             params = self.sam3d_params

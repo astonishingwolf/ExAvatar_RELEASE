@@ -12,6 +12,7 @@ if main_dir not in sys.path:
 import torch
 import torch.nn as nn
 from torch.nn import functional as F
+import math
 from pytorch3d.transforms import matrix_to_rotation_6d, rotation_6d_to_matrix, matrix_to_quaternion
 from pytorch3d.ops import knn_points
 from utils.transforms import eval_sh, RGB2SH, SH2RGB, get_fov, get_view_matrix, get_proj_matrix
@@ -268,7 +269,7 @@ class HumanGaussianSAM(nn.Module):
             use_rgb=True,
             n_layers=2,  # Changed from 3 to 2 to match F4DHuman (layers: 0=input->hidden, 2=hidden->output)
             hidden_channels=128,
-            clip_scaling=0.2,  # Match F4DHuman's clip_scaling=0.2 to prevent overly large scales
+            clip_scaling=0.8,  # Allow scales up to 0.8
             init_scaling=-5.0,
             init_density=0.99,
             sh_degree=0,
@@ -406,6 +407,11 @@ class HumanGaussianSAM(nn.Module):
                     print(f"Sample model keys: {list(model_keys)[:3]}")
                 if unexpected_keys:
                     print(f"Unexpected keys ({len(unexpected_keys)}): {list(unexpected_keys)[:5]}{'...' if len(unexpected_keys) > 5 else ''}")
+                
+                # Freeze scale parameters after loading checkpoint
+                self.gs_decoder_base.freeze_scale()
+                if hasattr(self, 'gs_decoder_refined'):
+                    self.gs_decoder_refined.freeze_scale()
             else:
                 print("Warning: No GSLayer weights found in checkpoint (expected keys with 'triplane_head.gs_layer.out_layers' or 'gs_layer.out_layers').")
         else:
@@ -791,9 +797,9 @@ class HumanGaussianSAM(nn.Module):
         # Validate and fix NaN/Inf values before returning
         # Fix scale (must be positive)
         scale_base = torch.clamp(torch.where(torch.isnan(scale_base) | torch.isinf(scale_base) | (scale_base <= 0), 
-                                             torch.ones_like(scale_base) * 0.001, scale_base), min=0.001, max=10.0)
+                                             torch.ones_like(scale_base) * 0.001, scale_base), min=0.001)
         scale_refined = torch.clamp(torch.where(torch.isnan(scale_refined) | torch.isinf(scale_refined) | (scale_refined <= 0), 
-                                                torch.ones_like(scale_refined) * 0.001, scale_refined), min=0.001, max=10.0)
+                                                torch.ones_like(scale_refined) * 0.001, scale_refined), min=0.001)
         
         # Fix rotation (normalize quaternions)
         rotation_base = torch.nn.functional.normalize(
@@ -897,17 +903,12 @@ class GaussianRenderer(nn.Module):
             mean_3d = torch.where(torch.isnan(mean_3d) | torch.isinf(mean_3d), torch.zeros_like(mean_3d), mean_3d)
         
         # Check scale
-        # F4DHuman uses clip_scaling=0.2 in GSLayer, so scales should be in [1e-5, 0.2] range
-        # If scales are too small (< 0.01), Gaussians appear as discrete points
-        # If scales are too large, they consume too much GPU memory
+        # Match F4DHuman: use 1e-5 as minimum (not 0.01) to allow smaller Gaussians
         scale = gaussian_assets['scale']
         if torch.isnan(scale).any() or torch.isinf(scale).any() or (scale <= 0).any():
             print(f"WARNING: Invalid scale: NaN={torch.isnan(scale).sum()}, Inf={torch.isinf(scale).sum()}, <=0={(scale <= 0).sum()}")
-            scale = torch.clamp(torch.where(torch.isnan(scale) | torch.isinf(scale) | (scale <= 0), torch.ones_like(scale) * 0.01, scale), min=0.001, max=10.0)
-        
-        # Ensure scales are reasonable for rendering (not too small to avoid discrete points)
-        # F4DHuman typically has scales in [0.01, 0.2] range after clip_scaling
-        scale = torch.clamp(scale, min=0.01, max=0.2)
+            # Use 1e-5 as default for NaN/Inf recovery (matching F4DHuman's clip_scaling min)
+            scale = torch.clamp(torch.where(torch.isnan(scale) | torch.isinf(scale) | (scale <= 0), torch.ones_like(scale) * 1e-5, scale), min=1e-5)
         
         # Check rotation (quaternion should be normalized)
         rotation = gaussian_assets['rotation']
