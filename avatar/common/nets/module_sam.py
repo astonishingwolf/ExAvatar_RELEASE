@@ -262,8 +262,11 @@ class HumanGaussianSAM(nn.Module):
         self.body_pose_dim = (len(sam_3d.joint_part.get('body', range(20))) - 1) * 6
         tri_feat_dim = cfg.triplane_shape[0] * 3
         
-        # GSLayer for base prediction (pose-independent)
-        # Match F4DHuman architecture: n_layers=2 (input->hidden->output), input_dim=768 (256*3)
+        triplane_bbox_min = (-0.7185, -0.0869, -0.1587)
+        triplane_bbox_max = (0.7185, 1.8126, 0.2759)
+        self.register_buffer('_triplane_bbox_min', torch.tensor(triplane_bbox_min, dtype=torch.float32))
+        self.register_buffer('_triplane_bbox_max', torch.tensor(triplane_bbox_max, dtype=torch.float32))
+        
         self.gs_decoder_base = GSLayer(
             in_channels=tri_feat_dim,  # 768 = 256 * 3
             use_rgb=True,
@@ -539,6 +542,13 @@ class HumanGaussianSAM(nn.Module):
         vertex_num = sam_3d.vertex_num
 
         self.register_buffer('pos_enc_mesh', pos_enc_mesh.float().cuda())
+        
+        # Optionally update bbox from actual mesh (can be disabled to use default F4DHuman-Priv values)
+        # Uncomment the following lines to compute bbox from mesh:
+        # mesh_bbox_min = pos_enc_mesh.min(dim=0)[0]
+        # mesh_bbox_max = pos_enc_mesh.max(dim=0)[0]
+        # self._triplane_bbox_min.data = mesh_bbox_min
+        # self._triplane_bbox_max.data = mesh_bbox_max
         self.register_buffer('skinning_weight', torch.cat([torch.ones((vertex_num, 1)), torch.zeros((vertex_num, sam_3d.joint_num-1))], dim=1).float().cuda())
         self.register_buffer('pose_dirs', torch.zeros((vertex_num*3, (sam_3d.joint_num-1)*9)).float().cuda())
         self.register_buffer('expr_dirs', torch.zeros((vertex_num, 3, 50)).float().cuda())
@@ -830,17 +840,46 @@ class HumanGaussianSAM(nn.Module):
 
     def extract_tri_feature(self):
         """Extract triplane features at query points (mesh vertices).
-        Matches F4DHuman's triplane sampling with align_corners=True.
+        Uses bbox-based normalization matching F4DHuman-Priv's triplane_sampler.py
         """
         device = self.triplane.device
-        xyz = (self.pos_enc_mesh.to(device) - torch.mean(self.pos_enc_mesh.to(device), 0)[None,:])
-        x, y, z = xyz[:,0]/(cfg.triplane_shape_3d[0]/2), xyz[:,1]/(cfg.triplane_shape_3d[1]/2), xyz[:,2]/(cfg.triplane_shape_3d[2]/2)
-        xy, xz, yz = torch.stack((x,y),1), torch.stack((x,z),1), torch.stack((y,z),1)
-        # Use align_corners=True to match F4DHuman's triplane sampling
-        feat_xy = F.grid_sample(self.triplane[0,None,:,:,:], xy[None,:,None,:], mode='bilinear', padding_mode='border', align_corners=True)[0,:,:,0]
-        feat_xz = F.grid_sample(self.triplane[1,None,:,:,:], xz[None,:,None,:], mode='bilinear', padding_mode='border', align_corners=True)[0,:,:,0]
-        feat_yz = F.grid_sample(self.triplane[2,None,:,:,:], yz[None,:,None,:], mode='bilinear', padding_mode='border', align_corners=True)[0,:,:,0]
-        return torch.cat((feat_xy, feat_xz, feat_yz)).permute(1,0)
+        query_points = self.pos_enc_mesh.to(device)
+        
+        # Bbox-based normalization matching F4DHuman-Priv
+        bbox_min = self._triplane_bbox_min.to(device)
+        bbox_max = self._triplane_bbox_max.to(device)
+        normalized = 2.0 * (query_points - bbox_min) / (bbox_max - bbox_min) - 1.0
+        xyz = torch.clamp(normalized, -1.0, 1.0)
+        
+        x, y, z = xyz[:, 0], xyz[:, 1], xyz[:, 2]
+        xy = torch.stack([x, y], dim=1)
+        xz = torch.stack([x, z], dim=1)
+        yz = torch.stack([y, z], dim=1)
+        
+        # Expand for batch dimension and grid_sample
+        xy = xy[None, :, None, :]  # [1, N, 1, 2]
+        xz = xz[None, :, None, :]  # [1, N, 1, 2]
+        yz = yz[None, :, None, :]  # [1, N, 1, 2]
+        
+        # Sample from triplane (matching F4DHuman-Priv's align_corners=True)
+        feat_xy = F.grid_sample(
+            self.triplane[0, None, :, :, :], xy,
+            mode='bilinear', padding_mode='border', align_corners=True
+        )[:, :, :, 0].permute(0, 2, 1)  # [1, N, C]
+        
+        feat_xz = F.grid_sample(
+            self.triplane[1, None, :, :, :], xz,
+            mode='bilinear', padding_mode='border', align_corners=True
+        )[:, :, :, 0].permute(0, 2, 1)  # [1, N, C]
+        
+        feat_yz = F.grid_sample(
+            self.triplane[2, None, :, :, :], yz,
+            mode='bilinear', padding_mode='border', align_corners=True
+        )[:, :, :, 0].permute(0, 2, 1)  # [1, N, C]
+        
+        # Concatenate and return [N, 3*C]
+        tri_feat = torch.cat([feat_xy, feat_xz, feat_yz], dim=2)
+        return tri_feat.squeeze(0)  # Remove batch dimension: [N, 3*C]
 
     def forward_geo_network(self, tri_feat, sam3d_param):
 
