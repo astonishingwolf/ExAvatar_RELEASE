@@ -17,7 +17,12 @@ from pytorch3d.transforms import matrix_to_rotation_6d, rotation_6d_to_matrix, m
 from pytorch3d.ops import knn_points
 from utils.transforms import eval_sh, RGB2SH, SH2RGB, get_fov, get_view_matrix, get_proj_matrix
 from utils.sam import sam_3d, SAM3D_CHECKPOINT_PATH, SAM3D_MHR_PATH
-from sam_3d_body import SAM3DBodyEstimator
+try:
+    from sam_3d_body import SAM3DBodyEstimator
+except ImportError:
+    SAM3DBodyEstimator = None
+
+from typing import Optional, Tuple
 
 from diff_gaussian_rasterization_depth import GaussianRasterizationSettings, GaussianRasterizer
 from nets.layer import make_linear_layers
@@ -241,6 +246,88 @@ class SceneGaussian(nn.Module):
         return {'mean_3d': mean_3d, 'opacity': opacity, 'scale': scale, 'rotation': rotation, 'rgb': rgb}
 
 
+
+
+class TriplaneSampler(nn.Module):
+    """
+    Lightweight triplane sampler without GSLayer.
+    """
+
+    def __init__(
+        self,
+        triplane_channels: int = 256,
+        triplane_bbox_min: Tuple[float, float, float] = (-0.7185, -0.0869, -0.1587),
+        triplane_bbox_max: Tuple[float, float, float] = (0.7185, 1.8126, 0.2759),
+    ):
+        super().__init__()
+        self.triplane_channels = triplane_channels
+
+        self.register_buffer("query_points_normalized", None)
+        self.register_buffer("_query_points", None)
+        self.register_buffer("_bbox_min", torch.tensor(triplane_bbox_min, dtype=torch.float32))
+        self.register_buffer("_bbox_max", torch.tensor(triplane_bbox_max, dtype=torch.float32))
+
+    @property
+    def query_points(self) -> Optional[torch.Tensor]:
+        return self._query_points
+
+    def set_query_points(self, query_points: torch.Tensor):
+        self._query_points = query_points.detach()
+        bbox_min = self._bbox_min.to(query_points.device)
+        bbox_max = self._bbox_max.to(query_points.device)
+        normalized = 2.0 * (query_points - bbox_min) / (bbox_max - bbox_min) - 1.0
+        self.query_points_normalized = torch.clamp(normalized, -1.0, 1.0)
+
+    def sample_triplane(self, triplane: torch.Tensor) -> torch.Tensor:
+        if self.query_points_normalized is None:
+            raise RuntimeError("Call set_query_points() before sampling triplane")
+
+        is_unbatched = triplane.dim() == 4
+        if is_unbatched:
+            triplane = triplane.unsqueeze(0)
+
+        xyz = self.query_points_normalized
+        x, y, z = xyz[:, 0], xyz[:, 1], xyz[:, 2]
+
+        xy = torch.stack([x, y], dim=1)
+        xz = torch.stack([x, z], dim=1)
+        yz = torch.stack([y, z], dim=1)
+
+        B = triplane.shape[0]
+        xy = xy[None, :, None, :].expand(B, -1, -1, -1)
+        xz = xz[None, :, None, :].expand(B, -1, -1, -1)
+        yz = yz[None, :, None, :].expand(B, -1, -1, -1)
+
+        feat_xy = F.grid_sample(
+            triplane[:, 0], xy,
+            mode="bilinear", padding_mode="border", align_corners=True
+        )
+        feat_xz = F.grid_sample(
+            triplane[:, 1], xz,
+            mode="bilinear", padding_mode="border", align_corners=True
+        )
+        feat_yz = F.grid_sample(
+            triplane[:, 2], yz,
+            mode="bilinear", padding_mode="border", align_corners=True
+        )
+
+        feat_xy = feat_xy[:, :, :, 0].permute(0, 2, 1)
+        feat_xz = feat_xz[:, :, :, 0].permute(0, 2, 1)
+        feat_yz = feat_yz[:, :, :, 0].permute(0, 2, 1)
+
+        tri_feat = torch.cat([feat_xy, feat_xz, feat_yz], dim=2)
+        if is_unbatched:
+            tri_feat = tri_feat.squeeze(0)
+        return tri_feat
+
+    def forward(self, triplane: torch.Tensor) -> torch.Tensor:
+        return self.sample_triplane(triplane)
+
+    def get_output_dim(self) -> int:
+        return self.triplane_channels * 3
+
+
+
 class HumanGaussianSAM(nn.Module):
 
     def __init__(self, avg_shape_param=None):
@@ -258,6 +345,9 @@ class HumanGaussianSAM(nn.Module):
         # Initialize MHR head from loaded model
         self._init_mhr_head()
 
+        # the sampler used in SAM 3DGS
+        self.triplane_sampler = TriplaneSampler()
+
         self.triplane = nn.Parameter(torch.zeros((3,*cfg.triplane_shape)).float().cuda())
         self.body_pose_dim = (len(sam_3d.joint_part.get('body', range(20))) - 1) * 6
         tri_feat_dim = cfg.triplane_shape[0] * 3
@@ -269,7 +359,7 @@ class HumanGaussianSAM(nn.Module):
             use_rgb=True,
             n_layers=2,  # Changed from 3 to 2 to match F4DHuman (layers: 0=input->hidden, 2=hidden->output)
             hidden_channels=128,
-            clip_scaling=0.8,  # Allow scales up to 0.8
+            clip_scaling=0.2, #0.8,  # Allow scales up to 0.8
             init_scaling=-5.0,
             init_density=0.99,
             sh_degree=0,
@@ -278,7 +368,7 @@ class HumanGaussianSAM(nn.Module):
             xyz_offset_max_step=0.1,
             fix_opacity=True,
             fix_rotation=True,
-            isotropic_gaussians=False,
+            isotropic_gaussians=True,
             use_fine_feat=False,
             do_initialize=True,
         )
@@ -297,8 +387,8 @@ class HumanGaussianSAM(nn.Module):
             xyz_offset=True,
             restrict_offset=True,
             xyz_offset_max_step=0.1,
-            fix_opacity=True,
-            fix_rotation=True,
+            fix_opacity=False,
+            fix_rotation=False,
             isotropic_gaussians=False,
             use_fine_feat=False,
             do_initialize=True,
@@ -315,7 +405,7 @@ class HumanGaussianSAM(nn.Module):
         else:
             num_shape_comps = self.mhr_head.num_shape_comps if hasattr(self.mhr_head, 'num_shape_comps') else 45
             self.shape_param = nn.Parameter(torch.zeros(num_shape_comps).float().cuda())
-            
+
         self.joint_offset = nn.Parameter(torch.zeros((sam_3d.joint_num, 3)).float().cuda())
         self.joint_offset.requires_grad = False  # Not optimizable, only used for loss computation
 
@@ -388,7 +478,7 @@ class HumanGaussianSAM(nn.Module):
                     # Remove 'gs_layer.' prefix to get relative key
                     new_key = key.replace('gs_layer.', '')
                     gslayer_state_dict[new_key] = value
-            
+
             if gslayer_state_dict:
                 model_keys = set(self.gs_decoder_base.state_dict().keys())
                 ckpt_keys = set(gslayer_state_dict.keys())
@@ -456,23 +546,20 @@ class HumanGaussianSAM(nn.Module):
         return checkpoint_path, mhr_path
 
     def _load_from_huggingface(self):
-
         """Attempt to load model from Hugging Face as fallback."""
-        try:
-            from sam_3d_body.build_models import load_sam_3d_body_hf
-            if SAM3DBodyEstimator is None:
-                return
-            
-            print("Attempting to load SAM 3D Body model from Hugging Face...")
-            hf_model, hf_cfg = load_sam_3d_body_hf("facebook/sam-3d-body-dinov3", device=sam_3d.device)
-            sam_3d.model = hf_model
-            sam_3d.model_cfg = hf_cfg
-            sam_3d.estimator = SAM3DBodyEstimator(hf_model, hf_cfg, None, None, None)
-            sam_3d.face = sam_3d.estimator.faces
-            sam_3d.vertex_num = int(np.max(sam_3d.face)) + 1 if sam_3d.face is not None else None
-            print("Successfully loaded model from Hugging Face!")
-        except Exception as e:
-            print(f"Failed to load from Hugging Face: {e}")
+
+        from sam_3d_body.build_models import load_sam_3d_body_hf
+        if SAM3DBodyEstimator is None:
+            return
+        
+        print("Attempting to load SAM 3D Body model from Hugging Face...")
+        hf_model, hf_cfg = load_sam_3d_body_hf("facebook/sam-3d-body-dinov3", device=sam_3d.device)
+        sam_3d.model = hf_model
+        sam_3d.model_cfg = hf_cfg
+        sam_3d.estimator = SAM3DBodyEstimator(hf_model, hf_cfg, None, None, None)
+        sam_3d.face = sam_3d.estimator.faces
+        sam_3d.vertex_num = int(np.max(sam_3d.face)) + 1 if sam_3d.face is not None else None
+        print("Successfully loaded model from Hugging Face!")
 
     def _init_mhr_head(self):
 
@@ -657,7 +744,7 @@ class HumanGaussianSAM(nn.Module):
         
         # Base prediction (pose-independent) using GSLayer
         gs_base = self.gs_decoder_base(tri_feat)  # Returns TensorDict with keys: xyz, scale, rotation, opacity, sh
-        
+
         # Extract outputs - GSLayer outputs should already be on correct device
         mean_offset = gs_base['xyz'].reshape(-1, 3)  # Already activated (sigmoid'd and scaled)
         scale_base = gs_base['scale'].reshape(-1, 3)  # Already activated (exp'd and clipped)
@@ -832,6 +919,10 @@ class HumanGaussianSAM(nn.Module):
         """Extract triplane features at query points (mesh vertices).
         Matches F4DHuman's triplane sampling with align_corners=True.
         """
+        if hasattr(self, 'triplane_sampler'):
+            self.triplane_sampler.set_query_points(self.pos_enc_mesh)
+            return self.triplane_sampler.sample_triplane(self.triplane)
+
         device = self.triplane.device
         xyz = (self.pos_enc_mesh.to(device) - torch.mean(self.pos_enc_mesh.to(device), 0)[None,:])
         x, y, z = xyz[:,0]/(cfg.triplane_shape_3d[0]/2), xyz[:,1]/(cfg.triplane_shape_3d[1]/2), xyz[:,2]/(cfg.triplane_shape_3d[2]/2)

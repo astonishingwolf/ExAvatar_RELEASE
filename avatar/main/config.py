@@ -55,6 +55,7 @@ class Config:
     vis_dir = osp.join(output_dir, 'vis')
     log_dir = osp.join(output_dir, 'log')
     result_dir = osp.join(output_dir, 'result')
+    test_check_dir = osp.join(output_dir, 'test_check')  # Default value
     human_model_path = osp.join('..', 'common', 'utils', 'human_model_files')
 
     def set_args(self, subject_id, fit_pose_to_test=False, continue_train=False, output_dir=None):

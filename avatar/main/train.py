@@ -1,7 +1,63 @@
 import argparse
+import os
 from config import cfg
 import torch
 from base import Trainer
+import matplotlib.pyplot as plt
+
+
+def record_and_plot_loss(loss_history, loss, cur_itr, save_dir, plot_interval=500):
+    """
+    Record training loss and plot every plot_interval iterations.
+
+    Args:
+        loss_history: dict of lists to store loss values over time
+        loss: dict of current loss values
+        cur_itr: current iteration number
+        save_dir: directory to save the plot
+        plot_interval: how often to plot (default 500)
+    """
+    # Record current losses
+    for k, v in loss.items():
+        if k not in loss_history:
+            loss_history[k] = []
+        loss_history[k].append(v.detach().cpu().item())
+
+    # Record total loss
+    total_loss = sum(v.detach().cpu().item() for v in loss.values())
+    if 'total' not in loss_history:
+        loss_history['total'] = []
+    loss_history['total'].append(total_loss)
+
+    # Plot every plot_interval iterations
+    if (cur_itr + 1) % plot_interval == 0 and cur_itr > 0:
+        fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+
+        # Plot individual losses
+        ax1 = axes[0]
+        for k, v in loss_history.items():
+            if k != 'total':
+                ax1.plot(v, label=k, alpha=0.8)
+        ax1.set_xlabel('Iteration')
+        ax1.set_ylabel('Loss')
+        ax1.set_title('Individual Losses')
+        ax1.legend(loc='upper right', fontsize=8)
+        ax1.grid(True, alpha=0.3)
+
+        # Plot total loss
+        ax2 = axes[1]
+        ax2.plot(loss_history['total'], label='total', color='red', linewidth=2)
+        ax2.set_xlabel('Iteration')
+        ax2.set_ylabel('Loss')
+        ax2.set_title('Total Loss')
+        ax2.legend()
+        ax2.grid(True, alpha=0.3)
+
+        plt.tight_layout()
+        plot_path = os.path.join(save_dir, 'loss_plot_iter.png')
+        plt.savefig(plot_path, dpi=150)
+        plt.close(fig)
+        print(f'Loss plot saved to {plot_path}')
 
 def parse_args():
     parser = argparse.ArgumentParser()
@@ -37,6 +93,9 @@ def main():
         else:
             print("Warning: Model not initialized yet or human_gaussian not found, cannot load checkpoints.")
     
+    # Initialize loss history for tracking and plotting
+    loss_history = {}
+
     for epoch in range(trainer.start_epoch, cfg.end_epoch):
         trainer.tot_timer.tic()
         trainer.read_timer.tic()
@@ -57,6 +116,9 @@ def main():
             trainer.optimizer.zero_grad()
             stats, loss = trainer.model(data, cur_itr, 'train')
             loss = {k:loss[k].mean() for k in loss}
+ 
+            # record and plot loss every 500 iterations
+            record_and_plot_loss(loss_history, loss, cur_itr, cfg.model_dir)
 
             # backward
             sum(loss[k] for k in loss).backward()
@@ -74,15 +136,15 @@ def main():
             
             # log
             trainer.gpu_timer.toc()
-            screen = [
-                'Epoch %d/%d itr %d/%d:' % (epoch, cfg.end_epoch, itr, trainer.itr_per_epoch),
-                'speed: %.2f(%.2fs r%.2f)s/itr' % (
-                    trainer.tot_timer.average_time, trainer.gpu_timer.average_time, trainer.read_timer.average_time),
-                '%.2fh/epoch' % (trainer.tot_timer.average_time / 3600. * trainer.itr_per_epoch),
-                ]
-            screen += ['%s: %.4f' % ('loss_' + k, v.detach()) for k,v in loss.items()]
-            trainer.logger.info(' '.join(screen))
-            print(cfg.model_dir)
+            if itr % 100 == 0:
+                screen = [
+                    'Epoch %d/%d itr %d/%d:' % (epoch, cfg.end_epoch, itr, trainer.itr_per_epoch),
+                    'speed: %.2f(%.2fs r%.2f)s/itr' % (
+                        trainer.tot_timer.average_time, trainer.gpu_timer.average_time, trainer.read_timer.average_time),
+                    '%.2fh/epoch' % (trainer.tot_timer.average_time / 3600. * trainer.itr_per_epoch),
+                    ]
+                screen += ['%s: %.4f' % ('loss_' + k, v.detach()) for k,v in loss.items()]
+                trainer.logger.info(' '.join(screen))
 
             trainer.tot_timer.toc()
             trainer.tot_timer.tic()

@@ -119,6 +119,26 @@ class GSLayer(nn.Module):
     def hyper_step(self, step):
         self.clip_scaling = self.clip_scaling_pruner.get_value(step)
 
+    def constrain_forward(self, ret, constrain_dict):
+
+        # body scaling constrain
+        # gs_attr.scaling[is_constrain_body] = gs_attr.scaling[is_constrain_body].clamp(max=0.02)  # magic number, which is used to constrain 
+        # hand opacity constrain
+
+        # force the hand's opacity to be 0.95
+        # gs_attr.opacity[is_hand] = gs_attr.opacity[is_hand].clamp(min=0.95)
+
+        # body scaling constrain
+        # is_constrain_body = constrain_dict['is_constrain_body']
+        is_upper_body = constrain_dict['is_upper_body']
+        scaling = ret['scale'] 
+        # scaling[is_constrain_body] body_constrain= scaling[is_constrain_body].clamp(max = 0.02)
+        scaling[is_upper_body] = scaling[is_upper_body].clamp(max = 0.02)
+        # scaling = scaling.clamp(max=0.02)
+        ret['scaling'] = scaling
+
+        return ret
+
     def freeze_scale(self):
         """Freeze scale parameters to prevent updates during training."""
         if 'scale' in self.out_layers:
@@ -190,6 +210,9 @@ class GSLayer(nn.Module):
             if k == "scale":
                 # sum before activation
                 v_ = self.scaling_activation(v)
+
+                if self.clip_scaling is not None:
+                    v_ = torch.clamp(v_, min=1e-5, max=self.clip_scaling)
 
                 if self.isotropic_gaussians:
                     v_ = v_.mean(dim=-1, keepdim=True).expand_as(v_)
