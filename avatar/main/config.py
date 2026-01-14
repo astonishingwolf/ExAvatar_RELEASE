@@ -57,10 +57,28 @@ class Config:
     result_dir = osp.join(output_dir, 'result')
     human_model_path = osp.join('..', 'common', 'utils', 'human_model_files')
 
-    def set_args(self, subject_id, fit_pose_to_test=False, continue_train=False, output_dir=None):
+    def set_args(self, subject_id, fit_pose_to_test=False, continue_train=False, output_dir=None, custom_dataset_dir=None):
         self.subject_id = subject_id
         self.fit_pose_to_test = fit_pose_to_test
         self.continue_train = continue_train
+        
+        # Handle custom dataset directory
+        if custom_dataset_dir is not None:
+            # Use Custom dataset if custom_dataset_dir is provided
+            self.dataset = 'Custom'
+            # Build root path: custom_dataset_dir/subject_id if subject_id provided, else just custom_dataset_dir
+            if subject_id:
+                self.custom_dataset_root = osp.abspath(osp.join(custom_dataset_dir, subject_id))
+            else:
+                self.custom_dataset_root = osp.abspath(custom_dataset_dir)
+            # Ensure Custom dataset path is in sys.path for import
+            from utils.dir import add_pypath
+            custom_dataset_module_path = osp.join(self.data_dir, 'Custom')
+            add_pypath(custom_dataset_module_path)
+        else:
+            # Default to NeuMan if custom_dataset_dir not provided
+            self.dataset = 'NeuMan'
+            self.custom_dataset_root = None
         
         # Set learning rate based on mode
         if self.fit_pose_to_test:

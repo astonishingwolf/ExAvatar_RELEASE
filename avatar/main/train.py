@@ -6,6 +6,7 @@ from base import Trainer
 def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument('--subject_id', type=str, dest='subject_id')
+    parser.add_argument('--custom_dataset_dir', type=str, default=None, help='Custom dataset directory path. If provided, uses Custom dataset. If subject_id is also provided, appends subject_id to this path.')
     parser.add_argument('--fit_pose_to_test', dest='fit_pose_to_test', action='store_true')
     parser.add_argument('--continue', dest='continue_train', action='store_true')
     parser.add_argument('--triplane_checkpoint', type=str, default=None, help='Path to triplane checkpoint (.pth)')
@@ -18,7 +19,7 @@ def parse_args():
 
 def main():
     args = parse_args()
-    cfg.set_args(args.subject_id, args.fit_pose_to_test, args.continue_train, output_dir=args.output_dir)
+    cfg.set_args(args.subject_id, args.fit_pose_to_test, args.continue_train, output_dir=args.output_dir, custom_dataset_dir=args.custom_dataset_dir)
 
     trainer = Trainer()
     trainer._make_batch_generator()
