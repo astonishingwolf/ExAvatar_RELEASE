@@ -10,12 +10,23 @@ from utils.preprocessing import load_img, get_bbox
 from utils.transforms import transform_joint_to_other_db
 from pytorch3d.transforms import quaternion_to_matrix
 import json
+from sklearn.decomposition import PCA
 
 class NeuMan(torch.utils.data.Dataset):
     def __init__(self, transform, data_split):
         self.data_split = data_split
         # Use subject_id from config to construct the data path
-        self.root_path = osp.join('/data1/datasets/NeuMan/preprocessed/NeuMan', cfg.subject_id)
+        # Check if custom dataset root is provided, otherwise use default path
+        if hasattr(cfg, 'custom_dataset_root') and cfg.custom_dataset_root is not None:
+            # If custom_dataset_root is provided, use it (for backward compatibility)
+            base_path = cfg.custom_dataset_root
+            if cfg.subject_id:
+                self.root_path = osp.join(base_path, cfg.subject_id)
+            else:
+                self.root_path = base_path
+        else:
+            # Default NeuMan path
+            self.root_path = osp.join('/data1/datasets/AnimatableHuman/NeuMan/preprocessed/NeuMan', cfg.subject_id)
         self.transform = transform
         self.cam_params, self.img_paths, self.mask_paths, self.kpts, self.sam3d_params, self.scene, self.frame_idx_list = self.load_data()
         self.load_id_info()
@@ -198,22 +209,50 @@ class NeuMan(torch.utils.data.Dataset):
                             shape_params_list.append(shape_params)
                 
                 if len(shape_params_list) > 0:
-                    # Calculate average shape parameter
                     avg_shape_param = np.mean(shape_params_list, axis=0)
                     self.avg_shape_param = torch.FloatTensor(avg_shape_param)
                     print(f"Calculated average shape_param from {len(shape_params_list)} frames, shape: {avg_shape_param.shape}")
                 else:
                     self.avg_shape_param = None
                     print("Warning: No shape_params found in SAM 3D results, cannot calculate average")
+                
+                pose_params_list = []
+                for frame_idx, frame_data in sam3d_params.items():
+                    if 'body_pose_params' in frame_data:
+                        pose = frame_data['body_pose_params']
+                        if isinstance(pose, np.ndarray):
+                            if pose.ndim > 1:
+                                pose = pose.flatten()
+                            pose_params_list.append(pose)
+                
+                if len(pose_params_list) > 0:
+                    all_poses = np.stack(pose_params_list)
+                    pose_dim = all_poses.shape[1]
+                    pca_dim = 4
+                    print(f"Computing PCA on {len(all_poses)} poses of dimension {pose_dim}")
+                    pca = PCA(n_components=pca_dim)
+                    pca.fit(all_poses)
+                    self.pose_pca_mean = torch.FloatTensor(pca.mean_)
+                    self.pose_pca_components = torch.FloatTensor(pca.components_.T)
+                    explained_var = pca.explained_variance_ratio_.sum()
+                    print(f"PCA explained variance: {explained_var:.4f} ({explained_var*100:.2f}%)")
+                else:
+                    print("Warning: No body_pose_params found for PCA, using identity projection")
+                    self.pose_pca_mean = None
+                    self.pose_pca_components = None
             except Exception as e:
                 print(f"Error loading SAM 3D results from {sam3d_results_path}: {e}")
                 import traceback
                 traceback.print_exc()
                 self.avg_shape_param = None
+                self.pose_pca_mean = None
+                self.pose_pca_components = None
         else:
             print(f"Warning: SAM 3D results file not found at {sam3d_results_path}")
             print("SAM 3D parameters will be None. Please provide the mhr_results.pth file.")
             self.avg_shape_param = None
+            self.pose_pca_mean = None
+            self.pose_pca_components = None
 
         # load point cloud of scene
         scene = []

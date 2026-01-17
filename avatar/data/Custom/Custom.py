@@ -5,35 +5,54 @@ import cv2
 import os.path as osp
 from glob import glob
 from config import cfg
-from utils.smpl_x import smpl_x
-from utils.flame import flame
 from utils.preprocessing import load_img, get_bbox 
 from utils.transforms import transform_joint_to_other_db
 from pytorch3d.transforms import quaternion_to_matrix
 import json
 
+try:
+    from utils.sam import sam_3d
+    USE_SAM3D = True
+except ImportError:
+    USE_SAM3D = False
+
+try:
+    from utils.smpl_x import smpl_x
+    from utils.flame import flame
+    USE_SMPLX = True
+except (ImportError, ValueError):
+    USE_SMPLX = False
+
 class Custom(torch.utils.data.Dataset):
     def __init__(self, transform, data_split):
         self.data_split = data_split
-        self.root_path = osp.join('..', 'data', 'Custom', 'data', cfg.subject_id)
+        # Use custom_dataset_root if provided, otherwise use default path
+        if hasattr(cfg, 'custom_dataset_root') and cfg.custom_dataset_root is not None:
+            self.root_path = cfg.custom_dataset_root
+        else:
+            self.root_path = osp.join('..', 'data', 'Custom', 'data', cfg.subject_id)
         self.transform = transform
         self.cam_params, self.img_paths, self.mask_paths, self.kpts, self.smplx_params, self.scene, self.frame_idx_list = self.load_data()
-        self.load_id_info()
+        if USE_SMPLX:
+            self.load_id_info()
         self.cam_dist = self.get_cam_dist()
 
     def load_data(self):
         cam_params, img_paths, mask_paths, kpts, smplx_params, frame_idx_list = {}, {}, {}, {}, {}, []
 
-        # read split file
+        # read split file (optional, if not found, use all available frames)
         if cfg.fit_pose_to_test:
             split_path = osp.join(self.root_path, 'frame_list_test.txt')
         else:
             split_path = osp.join(self.root_path, 'frame_list_train.txt')
-        with open(split_path) as f:
-            lines = f.readlines()
-        for line in lines:
-            frame_idx = int(line)
-            frame_idx_list.append(frame_idx)
+        if osp.exists(split_path):
+            with open(split_path) as f:
+                lines = f.readlines()
+            for line in lines:
+                frame_idx = int(line.strip())
+                frame_idx_list.append(frame_idx)
+        else:
+            print(f"Warning: Split file not found at {split_path}, will use all available frames")
 
         # load camera parameters
         if osp.isfile(osp.join(self.root_path, 'sparse', 'cameras.txt')) and osp.isfile(osp.join(self.root_path, 'sparse', 'images.txt')):
@@ -75,29 +94,41 @@ class Custom(torch.utils.data.Dataset):
         else:
             assert 0, 'camera parameters are not available'
 
-        # load image paths
+        # load image paths (try both 'frames' and 'img' folders)
         img_path_list = glob(osp.join(self.root_path, 'frames', '*.png'))
+        if not img_path_list:
+            img_path_list = glob(osp.join(self.root_path, 'img', '*.png'))
+        if not img_path_list:
+            img_path_list = glob(osp.join(self.root_path, 'images', '*.png'))
         for img_path in img_path_list:
-            frame_idx = int(img_path.split('/')[-1][:-4])
+            frame_idx = int(osp.basename(img_path)[:-4])
             img_paths[frame_idx] = img_path
 
-        # load mask paths
+        # load mask paths (try both 'masks' and 'mask' folders)
         mask_path_list = glob(osp.join(self.root_path, 'masks', '*.png'))
+        if not mask_path_list:
+            mask_path_list = glob(osp.join(self.root_path, 'mask', '*.png'))
         for mask_path in mask_path_list:
-            frame_idx = int(mask_path.split('/')[-1][:-4])
+            frame_idx = int(osp.basename(mask_path)[:-4])
             mask_paths[frame_idx] = mask_path
+        
+        # If frame_idx_list is empty, generate from available images
+        if not frame_idx_list and img_paths:
+            frame_idx_list = sorted(img_paths.keys())
        
-        # load keypoints
+        # load keypoints (optional)
         kpt_path_list = glob(osp.join(self.root_path, 'keypoints_whole_body', '*.json'))
         for kpt_path in kpt_path_list:
-            frame_idx = int(kpt_path.split('/')[-1][:-5])
+            frame_idx = int(osp.basename(kpt_path)[:-5])
             with open(kpt_path) as f:
                 kpts[frame_idx] = np.array(json.load(f), dtype=np.float32)
         
-        # load smplx parameters
+        # load smplx parameters (optional, for backward compatibility)
         smplx_param_path_list = glob(osp.join(self.root_path, 'smplx_optimized', 'smplx_params_smoothed', '*.json'))
+        if not smplx_param_path_list:
+            smplx_param_path_list = glob(osp.join(self.root_path, 'smplx_params', '*.json'))
         for smplx_param_path in smplx_param_path_list:
-            frame_idx = int(smplx_param_path.split('/')[-1][:-5])
+            frame_idx = int(osp.basename(smplx_param_path)[:-5])
             with open(smplx_param_path) as f:
                 smplx_params[frame_idx] = {k: torch.FloatTensor(v) for k,v in json.load(f).items()}
 
@@ -136,21 +167,31 @@ class Custom(torch.utils.data.Dataset):
         return cam_params, img_paths, mask_paths, kpts, smplx_params, scene, frame_idx_list
     
     def load_id_info(self):
-        with open(osp.join(self.root_path, 'smplx_optimized', 'shape_param.json')) as f:
-            shape_param = torch.FloatTensor(json.load(f))
-        with open(osp.join(self.root_path, 'smplx_optimized', 'face_offset.json')) as f:
-            face_offset = torch.FloatTensor(json.load(f))
-        with open(osp.join(self.root_path, 'smplx_optimized', 'joint_offset.json')) as f:
-            joint_offset = torch.FloatTensor(json.load(f))
-        with open(osp.join(self.root_path, 'smplx_optimized', 'locator_offset.json')) as f:
-            locator_offset = torch.FloatTensor(json.load(f))
-        smpl_x.set_id_info(shape_param, face_offset, joint_offset, locator_offset)
+        if not USE_SMPLX:
+            return
+        smplx_opt_path = osp.join(self.root_path, 'smplx_optimized')
+        if not osp.exists(smplx_opt_path):
+            return
+        try:
+            with open(osp.join(smplx_opt_path, 'shape_param.json')) as f:
+                shape_param = torch.FloatTensor(json.load(f))
+            with open(osp.join(smplx_opt_path, 'face_offset.json')) as f:
+                face_offset = torch.FloatTensor(json.load(f))
+            with open(osp.join(smplx_opt_path, 'joint_offset.json')) as f:
+                joint_offset = torch.FloatTensor(json.load(f))
+            with open(osp.join(smplx_opt_path, 'locator_offset.json')) as f:
+                locator_offset = torch.FloatTensor(json.load(f))
+            smpl_x.set_id_info(shape_param, face_offset, joint_offset, locator_offset)
 
-        texture_path = osp.join(self.root_path, 'smplx_optimized', 'face_texture.png')
-        texture = torch.FloatTensor(cv2.imread(texture_path)[:,:,::-1].copy().transpose(2,0,1))/255
-        texture_mask_path = osp.join(self.root_path, 'smplx_optimized', 'face_texture_mask.png')
-        texture_mask = torch.FloatTensor(cv2.imread(texture_mask_path).transpose(2,0,1))/255
-        flame.set_texture(texture, texture_mask)
+            texture_path = osp.join(smplx_opt_path, 'face_texture.png')
+            if osp.exists(texture_path):
+                texture = torch.FloatTensor(cv2.imread(texture_path)[:,:,::-1].copy().transpose(2,0,1))/255
+                texture_mask_path = osp.join(smplx_opt_path, 'face_texture_mask.png')
+                if osp.exists(texture_mask_path):
+                    texture_mask = torch.FloatTensor(cv2.imread(texture_mask_path).transpose(2,0,1))/255
+                    flame.set_texture(texture, texture_mask)
+        except Exception as e:
+            print(f"Warning: Could not load SMPLX id info: {e}")
 
     def __len__(self):
         return len(self.frame_idx_list)

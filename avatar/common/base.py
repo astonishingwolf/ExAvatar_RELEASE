@@ -14,8 +14,7 @@ from logger import colorlogger
 from torch.nn.parallel.data_parallel import DataParallel
 from model import get_model
 
-# dynamic dataset import
-exec('from ' + cfg.dataset + ' import ' + cfg.dataset)
+# dynamic dataset import - will be imported lazily in _make_batch_generator
 
 def get_expon_lr_func(
     lr_init, lr_final, lr_delay_steps=0, lr_delay_mult=1.0, max_steps=1000000
@@ -110,13 +109,19 @@ class Trainer(Base):
     def _make_batch_generator(self):
         # data load and construct batch generator
         self.logger.info("Creating dataset...")
-        trainset_loader = eval(cfg.dataset)(transforms.ToTensor(), 'train')
+        # Import dataset class dynamically based on cfg.dataset
+        import importlib
+        dataset_module = importlib.import_module(cfg.dataset)
+        dataset_class = getattr(dataset_module, cfg.dataset)
+        trainset_loader = dataset_class(transforms.ToTensor(), 'train')
         self.itr_per_epoch = math.ceil(len(trainset_loader) / cfg.num_gpus / cfg.batch_size)
         self.batch_generator = DataLoader(dataset=trainset_loader, batch_size=cfg.num_gpus*cfg.batch_size, shuffle=True, num_workers=cfg.num_thread, pin_memory=True)
         self.scene = trainset_loader.scene
         self.cam_dist = trainset_loader.cam_dist
         self.sam3d_params = getattr(trainset_loader, 'sam3d_params', None)
         self.avg_shape_param = getattr(trainset_loader, 'avg_shape_param', None)
+        self.pose_pca_mean = getattr(trainset_loader, 'pose_pca_mean', None)
+        self.pose_pca_components = getattr(trainset_loader, 'pose_pca_components', None)
 
     def _make_model(self, epoch=None):
         if cfg.continue_train:
@@ -125,7 +130,7 @@ class Trainer(Base):
             # Use sam3d_params (SAM 3D Body parameters)
             params = self.sam3d_params
             avg_shape_param = self.avg_shape_param
-            model = get_model(None, None, scene_point_num, params, avg_shape_param)
+            model = get_model(None, None, scene_point_num, params, avg_shape_param, self.pose_pca_mean, self.pose_pca_components)
             model = DataParallel(model).cuda()
             model.module.load_state_dict(ckpt['network'], strict=False)
             if hasattr(model.module, 'human_gaussian'):
@@ -137,7 +142,7 @@ class Trainer(Base):
             # Use sam3d_params (SAM 3D Body parameters)
             params = self.sam3d_params
             avg_shape_param = self.avg_shape_param
-            model = get_model(self.scene, self.cam_dist, None, params, avg_shape_param)
+            model = get_model(self.scene, self.cam_dist, None, params, avg_shape_param, self.pose_pca_mean, self.pose_pca_components)
             model = DataParallel(model).cuda()
         optimizer = self.get_optimizer(model.module.optimizable_params)
         scheduler = self.get_scheduler()
@@ -179,13 +184,19 @@ class Tester(Base):
     def _make_batch_generator(self):
         # data load and construct batch generator
         self.logger.info("Creating dataset...")
-        testset_loader = eval(cfg.dataset)(transforms.ToTensor(), 'test')
+        # Import dataset class dynamically based on cfg.dataset
+        import importlib
+        dataset_module = importlib.import_module(cfg.dataset)
+        dataset_class = getattr(dataset_module, cfg.dataset)
+        testset_loader = dataset_class(transforms.ToTensor(), 'test')
         batch_generator = DataLoader(dataset=testset_loader, batch_size=cfg.num_gpus*cfg.batch_size, shuffle=False, num_workers=cfg.num_thread, pin_memory=True)
         
         self.testset = testset_loader
         self.batch_generator = batch_generator
         self.sam3d_params = getattr(testset_loader, 'sam3d_params', None)
         self.avg_shape_param = getattr(testset_loader, 'avg_shape_param', None)
+        self.pose_pca_mean = getattr(testset_loader, 'pose_pca_mean', None)
+        self.pose_pca_components = getattr(testset_loader, 'pose_pca_components', None)
 
     def _make_model(self):
         model_path = os.path.join(cfg.model_dir, 'snapshot_%d.pth' % self.test_epoch)
@@ -199,7 +210,7 @@ class Tester(Base):
         # Use sam3d_params (SAM 3D Body parameters)
         params = getattr(self, 'sam3d_params', None)
         avg_shape_param = getattr(self, 'avg_shape_param', None)
-        model = get_model(None, None, scene_point_num, params, avg_shape_param)
+        model = get_model(None, None, scene_point_num, params, avg_shape_param, self.pose_pca_mean, self.pose_pca_components)
         model = DataParallel(model).cuda()
         model.module.load_state_dict(ckpt['network'], strict=False)
         model.eval()

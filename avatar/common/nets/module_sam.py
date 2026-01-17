@@ -3,21 +3,23 @@ import os.path as osp
 import sys
 import glob
 common_dir = osp.dirname(osp.dirname(osp.abspath(__file__)))
-if common_dir not in sys.path:
-    sys.path.insert(0, common_dir)
+import sys
+sys.path.insert(0, common_dir)
 main_dir = osp.join(osp.dirname(common_dir), 'main')
-if main_dir not in sys.path:
-    sys.path.insert(0, main_dir)
+sys.path.insert(0, main_dir)
 
 import torch
 import torch.nn as nn
 from torch.nn import functional as F
 import math
+import numpy as np
 from pytorch3d.transforms import matrix_to_rotation_6d, rotation_6d_to_matrix, matrix_to_quaternion
 from pytorch3d.ops import knn_points
+from pytorch3d.structures import Meshes
 from utils.transforms import eval_sh, RGB2SH, SH2RGB, get_fov, get_view_matrix, get_proj_matrix
 from utils.sam import sam_3d, SAM3D_CHECKPOINT_PATH, SAM3D_MHR_PATH
 from sam_3d_body import SAM3DBodyEstimator
+import tinycudann as tcnn
 
 from diff_gaussian_rasterization_depth import GaussianRasterizationSettings, GaussianRasterizer
 from nets.layer import make_linear_layers
@@ -25,9 +27,10 @@ from pytorch3d.structures import Meshes
 from config import cfg
 import numpy as np
 from sam_3d_body.models.heads import build_head
+
 os.environ['TORCH_USE_CUDA_DSA'] = '1'
 os.environ['CUDA_LAUNCH_BLOCKING'] = '1'
-# Import GSLayer from local implementation
+
 try:
     from .gs_layer import GSLayer
 except ImportError:
@@ -84,6 +87,32 @@ def replace_param_from_optimizer(param, name, optimizer):
             return {name: group['params'][0]}
     return {}
 
+from nets.config_utils import load_hash_config
+
+hash_cfg = load_hash_config()
+
+class HashGrid_w_pose(nn.Module):
+    def __init__(self, device='cuda'):  
+        super(HashGrid_w_pose, self).__init__()
+        self.device = device
+        # Encode pose (4D PCA), position (3D), and normal (3D) separately
+        # Use float32 precision to match GSLayer expectations
+        self.pose_encoding = tcnn.Encoding(4, hash_cfg["encoding"], dtype=torch.float32)
+        self.position_encoding = tcnn.Encoding(3, hash_cfg["encoding"], dtype=torch.float32)
+        self.normal_encoding = tcnn.Encoding(3, hash_cfg["encoding"], dtype=torch.float32)
+        self.n_output_dims = (self.pose_encoding.n_output_dims + 
+                              self.position_encoding.n_output_dims + 
+                              self.normal_encoding.n_output_dims)
+
+    def forward(self, pose, position, normal) -> torch.Tensor:
+        pose_encoded = self.pose_encoding(pose)
+        position_encoded = self.position_encoding(position)
+        normal_encoded = self.normal_encoding(normal)
+        
+        # Concatenate all encoded features
+        encoded_features = torch.cat((pose_encoded, position_encoded, normal_encoded), dim=1)
+        
+        return encoded_features
 
 class SceneGaussian(nn.Module):
     def __init__(self):
@@ -246,33 +275,30 @@ class HumanGaussianSAM(nn.Module):
     def __init__(self, avg_shape_param=None):
         super().__init__()
         
-        # Try to load model if not already loaded
         if sam_3d.model is None or sam_3d.model_cfg is None:
             checkpoint_path, mhr_path = self._find_checkpoint_paths()
             sam_3d.load_model_MHR(checkpoint_path=checkpoint_path, mhr_path=mhr_path)
-            
-            # Fallback to Hugging Face if local files not found
             if sam_3d.model is None or sam_3d.model_cfg is None:
                 self._load_from_huggingface()
         
-        # Initialize MHR head from loaded model
         self._init_mhr_head()
 
         self.triplane = nn.Parameter(torch.zeros((3,*cfg.triplane_shape)).float().cuda())
-        self.body_pose_dim = (len(sam_3d.joint_part.get('body', range(20))) - 1) * 6
+        self.body_pose_dim = 133
+        self.pose_pca_dim = 4
         tri_feat_dim = cfg.triplane_shape[0] * 3
-        
         triplane_bbox_min = (-0.7185, -0.0869, -0.1587)
         triplane_bbox_max = (0.7185, 1.8126, 0.2759)
+
         self.register_buffer('_triplane_bbox_min', torch.tensor(triplane_bbox_min, dtype=torch.float32))
         self.register_buffer('_triplane_bbox_max', torch.tensor(triplane_bbox_max, dtype=torch.float32))
         
         self.gs_decoder_base = GSLayer(
-            in_channels=tri_feat_dim,  # 768 = 256 * 3
+            in_channels=tri_feat_dim, 
             use_rgb=True,
-            n_layers=2,  # Changed from 3 to 2 to match F4DHuman (layers: 0=input->hidden, 2=hidden->output)
+            n_layers=2, 
             hidden_channels=128,
-            clip_scaling=0.8,  # Allow scales up to 0.8
+            clip_scaling=0.8, 
             init_scaling=-5.0,
             init_density=0.99,
             sh_degree=0,
@@ -286,14 +312,18 @@ class HumanGaussianSAM(nn.Module):
             do_initialize=True,
         )
         
-        # GSLayer for refined prediction (pose-dependent, includes pose encoding and normal)
-        refined_feat_dim = tri_feat_dim + self.body_pose_dim + 3  # triplane + pose + normal
+        # Initialize hash grid for encoding pose, position, and normal
+        self.hash_grid = HashGrid_w_pose(device='cuda')
+        # Calculate output dimension: pose (4D) + position (3D) + normal (3D) all encoded
+        # Each encoding outputs n_levels * n_features_per_level = 16 * 2 = 32 dims
+        refined_feat_dim = self.hash_grid.n_output_dims
+
         self.gs_decoder_refined = GSLayer(
             in_channels=refined_feat_dim,
             use_rgb=True,
-            n_layers=2,  # Changed from 3 to 2 to match F4DHuman architecture
+            n_layers=2, 
             hidden_channels=128,
-            clip_scaling=None,  # No max clamping to match old behavior
+            clip_scaling=None, 
             init_scaling=-5.0,
             init_density=0.99,
             sh_degree=0,
@@ -306,145 +336,91 @@ class HumanGaussianSAM(nn.Module):
             use_fine_feat=False,
             do_initialize=True,
         )
-        # breakpoint()
-        if avg_shape_param is not None:
-            if isinstance(avg_shape_param, torch.Tensor):
-                init_shape = avg_shape_param.cuda()
-            else:
-                init_shape = torch.FloatTensor(avg_shape_param).cuda()
-            if init_shape.dim() > 1:
-                init_shape = init_shape.flatten()
-            self.shape_param = nn.Parameter(init_shape.float())
-        else:
-            num_shape_comps = self.mhr_head.num_shape_comps if hasattr(self.mhr_head, 'num_shape_comps') else 45
-            self.shape_param = nn.Parameter(torch.zeros(num_shape_comps).float().cuda())
-            
+
+        init_shape = avg_shape_param.cuda()
+        self.shape_param = nn.Parameter(init_shape.float())     
         self.joint_offset = nn.Parameter(torch.zeros((sam_3d.joint_num, 3)).float().cuda())
-        self.joint_offset.requires_grad = False  # Not optimizable, only used for loss computation
+        self.joint_offset.requires_grad = False
+        
+        self.pose_pca_mean = None
+        self.pose_pca_components = None
+        self.neutral_position = None
+        self.neutral_normal = None
 
     def load_pretrained_checkpoints(self, triplane_path, gslayer_checkpoint_path):
-        """Load pretrained triplane and GSLayer weights from checkpoints.
-        
-        Args:
-            triplane_path (str): Path to triplane checkpoint file (.pth) - expects shape [3, 256, 128, 128] or [1, 3, 256, 128, 128]
-            gslayer_checkpoint_path (str): Path to GSLayer checkpoint file (.pth) - expects keys 'triplane_head.gs_layer.*'
-        """
         device = next(self.parameters()).device
-        expected_triplane_shape = (3, cfg.triplane_shape[0], cfg.triplane_shape[1], cfg.triplane_shape[2])  # [3, 256, 128, 128]
+        expected_shape = (3, cfg.triplane_shape[0], cfg.triplane_shape[1], cfg.triplane_shape[2])
         
-        # Load triplane checkpoint
-        if triplane_path is not None and triplane_path:
+        if triplane_path:
             print(f"Loading triplane from {triplane_path}")
-            triplane_ckpt = torch.load(triplane_path, map_location=device, weights_only=False)
-            
-            # Extract triplane tensor
-            if isinstance(triplane_ckpt, dict):
-                triplane_data = triplane_ckpt.get('triplane', None)
-                if triplane_data is None:
-                    # Try to find any triplane key
-                    triplane_keys = [k for k in triplane_ckpt.keys() if 'triplane' in k and not isinstance(triplane_ckpt[k], dict)]
-                    if triplane_keys:
-                        triplane_data = triplane_ckpt[triplane_keys[0]]
-            else:
-                triplane_data = triplane_ckpt
+            ckpt = torch.load(triplane_path, map_location=device, weights_only=False)
+            triplane_data = ckpt.get('triplane') if isinstance(ckpt, dict) else ckpt
+            if triplane_data is None and isinstance(ckpt, dict):
+                triplane_keys = [k for k in ckpt.keys() if 'triplane' in k and not isinstance(ckpt[k], dict)]
+                triplane_data = ckpt[triplane_keys[0]] if triplane_keys else None
             
             if triplane_data is None:
                 print("Warning: Could not find triplane data in checkpoint.")
             else:
-                # Remove batch dimension if present: [1, 3, 256, 128, 128] -> [3, 256, 128, 128]
                 if triplane_data.dim() == 5 and triplane_data.shape[0] == 1:
                     triplane_data = triplane_data.squeeze(0)
-                
-                # Verify shape matches expected
-                if triplane_data.shape != expected_triplane_shape:
-                    raise ValueError(
-                        f"Triplane shape mismatch: got {triplane_data.shape}, expected {expected_triplane_shape}. "
-                        f"Please ensure checkpoint triplane has shape {expected_triplane_shape}"
-                    )
-                
-                # Load into model
+                if triplane_data.shape != expected_shape:
+                    raise ValueError(f"Triplane shape mismatch: got {triplane_data.shape}, expected {expected_shape}")
                 with torch.no_grad():
                     self.triplane.data = triplane_data.float()
                 print(f"Successfully loaded triplane with shape {self.triplane.shape}")
         else:
             print("No triplane checkpoint path provided, using random initialization.")
         
-        # Load GSLayer checkpoint
-        if gslayer_checkpoint_path is not None and gslayer_checkpoint_path:
+        if gslayer_checkpoint_path:
             print(f"Loading GSLayer weights from {gslayer_checkpoint_path}")
-            gslayer_ckpt = torch.load(gslayer_checkpoint_path, map_location=device, weights_only=False)
-            
-            if not isinstance(gslayer_ckpt, dict):
+            ckpt = torch.load(gslayer_checkpoint_path, map_location=device, weights_only=False)
+            if not isinstance(ckpt, dict):
                 print("Warning: GSLayer checkpoint is not a dictionary, skipping.")
                 return
-
-            gslayer_state_dict = {}
-            for key, value in gslayer_ckpt.items():
-                # Handle two possible key formats:
-                # 1. 'triplane_head.gs_layer.out_layers.*' -> 'out_layers.*'
-                # 2. 'gs_layer.out_layers.*' -> 'out_layers.*'
-                if 'triplane_head.gs_layer.out_layers' in key:
-                    # Remove 'triplane_head.gs_layer.' prefix to get relative key
-                    new_key = key.replace('triplane_head.gs_layer.', '')
-                    gslayer_state_dict[new_key] = value
-                elif 'gs_layer.out_layers' in key:
-                    # Remove 'gs_layer.' prefix to get relative key
-                    new_key = key.replace('gs_layer.', '')
-                    gslayer_state_dict[new_key] = value
             
-            if gslayer_state_dict:
-                model_keys = set(self.gs_decoder_base.state_dict().keys())
-                ckpt_keys = set(gslayer_state_dict.keys())
-                
-                print(f"Model has {len(model_keys)} keys, checkpoint has {len(ckpt_keys)} keys")
-                print(f"Matching keys: {len(model_keys & ckpt_keys)}")
-                
-                missing_keys, unexpected_keys = self.gs_decoder_base.load_state_dict(gslayer_state_dict, strict=False)
-                
-                loaded_count = len(gslayer_state_dict) - len(missing_keys)
-                print(f"Successfully loaded {loaded_count}/{len(gslayer_state_dict)} GSLayer weights into gs_decoder_base.")
-                
+            state_dict = {}
+            for key, value in ckpt.items():
+                if 'triplane_head.gs_layer.out_layers' in key:
+                    state_dict[key.replace('triplane_head.gs_layer.', '')] = value
+                elif 'gs_layer.out_layers' in key:
+                    state_dict[key.replace('gs_layer.', '')] = value
+            
+            if state_dict:
+                missing_keys, unexpected_keys = self.gs_decoder_base.load_state_dict(state_dict, strict=False)
+                loaded_count = len(state_dict) - len(missing_keys)
+                print(f"Successfully loaded {loaded_count}/{len(state_dict)} GSLayer weights.")
                 if missing_keys:
                     print(f"Missing keys ({len(missing_keys)}): {list(missing_keys)[:5]}{'...' if len(missing_keys) > 5 else ''}")
-                    # Show sample model keys for comparison
-                    print(f"Sample model keys: {list(model_keys)[:3]}")
                 if unexpected_keys:
                     print(f"Unexpected keys ({len(unexpected_keys)}): {list(unexpected_keys)[:5]}{'...' if len(unexpected_keys) > 5 else ''}")
-                
-                # Freeze scale parameters after loading checkpoint
                 self.gs_decoder_base.freeze_scale()
                 if hasattr(self, 'gs_decoder_refined'):
                     self.gs_decoder_refined.freeze_scale()
             else:
-                print("Warning: No GSLayer weights found in checkpoint (expected keys with 'triplane_head.gs_layer.out_layers' or 'gs_layer.out_layers').")
+                print("Warning: No GSLayer weights found in checkpoint.")
         else:
             print("No GSLayer checkpoint path provided, using random initialization.")
 
     def _find_checkpoint_paths(self):
 
-        """Search for checkpoint and MHR model files in various locations."""
         checkpoint_path = SAM3D_CHECKPOINT_PATH
         mhr_path = SAM3D_MHR_PATH
         
-        # If checkpoint not found, search recursively in sam-3d-body directory
         if checkpoint_path is None or not osp.exists(checkpoint_path):
             sam3d_repo_path = osp.join(
                 osp.dirname(osp.dirname(osp.dirname(osp.abspath(__file__)))),
                 'thirdparty', 'sam-3d-body'
             )
-            
-            # Search patterns for checkpoint files
             ckpt_patterns = [
                 osp.join(sam3d_repo_path, '**', '*.ckpt'),
                 osp.join(sam3d_repo_path, '**', 'model.ckpt'),
                 osp.join(sam3d_repo_path, 'checkpoints', '**', '*.ckpt'),
             ]
-            
             for pattern in ckpt_patterns:
                 matches = glob.glob(pattern, recursive=True)
                 if matches:
                     checkpoint_path = matches[0]
-                    # Find corresponding MHR file
                     ckpt_dir = osp.dirname(checkpoint_path)
                     for mhr_candidate in [
                         osp.join(ckpt_dir, 'assets', 'mhr_model.pt'),
@@ -518,52 +494,119 @@ class HumanGaussianSAM(nn.Module):
         val = val.to(device)
         if val.dim() == 1 and len(default_shape) == 2:
             val = val.unsqueeze(0)
+
         return val
 
-    def init(self):
+    
+    def _project_pose_to_pca(self, body_pose_params):
+        """Project body_pose_params to 4D PCA space."""
+        if not hasattr(self, '_pose_pca_mean') or self._pose_pca_mean is None:
+            batch_size = body_pose_params.shape[0] if body_pose_params.dim() > 1 else 1
+            return torch.zeros((batch_size, self.pose_pca_dim), 
+                             device=body_pose_params.device, dtype=body_pose_params.dtype)
+        
+        if body_pose_params.dim() == 1:
+            body_pose_params = body_pose_params.unsqueeze(0)
+        
+        pose_flat = body_pose_params.flatten(1)
+        if pose_flat.shape[1] != self.body_pose_dim:
+            pose_flat = pose_flat[:, :self.body_pose_dim] if pose_flat.shape[1] > self.body_pose_dim else torch.cat([pose_flat, torch.zeros((pose_flat.shape[0], self.body_pose_dim - pose_flat.shape[1]), device=pose_flat.device)], dim=1)
+        
+        pose_centered = pose_flat - self._pose_pca_mean.to(pose_flat.device)
+        pose_pca = torch.matmul(pose_centered, self._pose_pca_components.to(pose_flat.device))
+        return pose_pca
+
+    def _register_or_update_buffer(self, name, tensor):
+        """Register a buffer if it doesn't exist, otherwise update it."""
+        if name in self._buffers:
+            # Buffer is already registered
+            buffer = self._buffers[name]
+            if buffer is not None:
+                # Update existing buffer
+                buffer.data = tensor
+            else:
+                # Buffer is None, replace it directly
+                self._buffers[name] = tensor
+                # Update the attribute directly to bypass PyTorch's checks
+                object.__setattr__(self, name, tensor)
+        elif hasattr(self, name):
+            # Attribute exists but not as a registered buffer
+            attr = getattr(self, name)
+            if attr is not None and hasattr(attr, 'data'):
+                # Try to update if it has a data attribute
+                attr.data = tensor
+            else:
+                # Remove attribute and register as buffer
+                delattr(self, name)
+                self.register_buffer(name, tensor)
+        else:
+            # Doesn't exist, register it
+            self.register_buffer(name, tensor)
+
+    def init(self, pose_pca_mean=None, pose_pca_components=None):
 
         if sam_3d.vertex_num is None:
             raise RuntimeError("SAM 3D vertex_num not initialized.")
-        
-        # Get actual mesh vertices for triplane feature extraction
-        # This is critical - pos_enc_mesh must contain real vertex positions, not zeros!
+
         mesh_neutral_pose, _, _, _ = self.get_neutral_pose_human(use_id_info=True)
         device = mesh_neutral_pose.device if hasattr(mesh_neutral_pose, 'device') else torch.device('cuda')
         pos_enc_mesh = mesh_neutral_pose.to(device).reshape(-1, 3)
-        
-        # CRITICAL: Ensure vertex_num matches actual mesh vertices
-        # F4DHuman uses 18439 vertices (MHR mesh), not 10475 (SMPL-X)
         actual_vertex_num = pos_enc_mesh.shape[0]
+
         if sam_3d.vertex_num != actual_vertex_num:
             print(f"Warning: sam_3d.vertex_num ({sam_3d.vertex_num}) != actual mesh vertices ({actual_vertex_num})")
             print(f"Updating vertex_num to match actual mesh: {actual_vertex_num}")
             sam_3d.vertex_num = actual_vertex_num
         
         vertex_num = sam_3d.vertex_num
-
-        self.register_buffer('pos_enc_mesh', pos_enc_mesh.float().cuda())
+        self._register_or_update_buffer('pos_enc_mesh', pos_enc_mesh.float().cuda())
         
-        # Optionally update bbox from actual mesh (can be disabled to use default F4DHuman-Priv values)
-        # Uncomment the following lines to compute bbox from mesh:
-        # mesh_bbox_min = pos_enc_mesh.min(dim=0)[0]
-        # mesh_bbox_max = pos_enc_mesh.max(dim=0)[0]
-        # self._triplane_bbox_min.data = mesh_bbox_min
-        # self._triplane_bbox_max.data = mesh_bbox_max
-        self.register_buffer('skinning_weight', torch.cat([torch.ones((vertex_num, 1)), torch.zeros((vertex_num, sam_3d.joint_num-1))], dim=1).float().cuda())
-        self.register_buffer('pose_dirs', torch.zeros((vertex_num*3, (sam_3d.joint_num-1)*9)).float().cuda())
-        self.register_buffer('expr_dirs', torch.zeros((vertex_num, 3, 50)).float().cuda())
-        self.register_buffer('is_rhand', torch.zeros((vertex_num,)).bool().cuda())
-        self.register_buffer('is_lhand', torch.zeros((vertex_num,)).bool().cuda())
-        self.register_buffer('is_face', torch.zeros((vertex_num,)).bool().cuda())
-        self.register_buffer('is_face_expr', torch.zeros((vertex_num,)).bool().cuda())
-        self.register_buffer('is_cavity', torch.zeros((vertex_num,)).bool().cuda())
-        self.register_buffer('vertex_num', torch.LongTensor([vertex_num]).cuda())
+        bbox_min = self._triplane_bbox_min.to(pos_enc_mesh.device)
+        bbox_max = self._triplane_bbox_max.to(pos_enc_mesh.device)
+        normalized = 2.0 * (pos_enc_mesh - bbox_min) / (bbox_max - bbox_min) - 1.0
+        self._register_or_update_buffer('query_points_normalized', torch.clamp(normalized, -1.0, 1.0))
+        
+        with torch.no_grad():
+            if sam_3d.face is not None and sam_3d.face.shape[0] > 0:
+                neutral_mesh = Meshes(verts=pos_enc_mesh[None], faces=torch.LongTensor(sam_3d.face).to(device)[None])
+                neutral_normal = neutral_mesh.verts_normals_packed().reshape(vertex_num, 3)
+            else:
+                neutral_normal = torch.zeros((vertex_num, 3), device=device)
+        
+        self._register_or_update_buffer('neutral_position', pos_enc_mesh.float().cuda())
+        self._register_or_update_buffer('neutral_normal', neutral_normal.float().cuda())
+        
+        if pose_pca_mean is not None and pose_pca_components is not None:
+            if isinstance(pose_pca_mean, np.ndarray):
+                pose_pca_mean = torch.from_numpy(pose_pca_mean).float()
+            if isinstance(pose_pca_components, np.ndarray):
+                pose_pca_components = torch.from_numpy(pose_pca_components).float()
+            self._register_or_update_buffer('_pose_pca_mean', pose_pca_mean.cuda())
+            self._register_or_update_buffer('_pose_pca_components', pose_pca_components.cuda())
+        else:
+            print("Warning: No PCA components provided, using identity projection")
+            if not hasattr(self, '_pose_pca_mean'):
+                self.register_buffer('_pose_pca_mean', torch.zeros(self.body_pose_dim, dtype=torch.float32).cuda())
+            if not hasattr(self, '_pose_pca_components'):
+                self.register_buffer('_pose_pca_components', torch.eye(self.body_pose_dim, self.pose_pca_dim, dtype=torch.float32).cuda())
+        
+        self._register_or_update_buffer('skinning_weight', torch.cat([torch.ones((vertex_num, 1)), torch.zeros((vertex_num, sam_3d.joint_num-1))], dim=1).float().cuda())
+        self._register_or_update_buffer('pose_dirs', torch.zeros((vertex_num*3, (sam_3d.joint_num-1)*9)).float().cuda())
+        self._register_or_update_buffer('expr_dirs', torch.zeros((vertex_num, 3, 50)).float().cuda())
+        self._register_or_update_buffer('is_rhand', torch.zeros((vertex_num,)).bool().cuda())
+        self._register_or_update_buffer('is_lhand', torch.zeros((vertex_num,)).bool().cuda())
+        self._register_or_update_buffer('is_face', torch.zeros((vertex_num,)).bool().cuda())
+        self._register_or_update_buffer('is_face_expr', torch.zeros((vertex_num,)).bool().cuda())
+        self._register_or_update_buffer('is_cavity', torch.zeros((vertex_num,)).bool().cuda())
+        self._register_or_update_buffer('vertex_num', torch.LongTensor([vertex_num]).cuda())
+    
 
     def get_optimizable_params(self):
 
         return [
             {'params': [self.triplane], 'name': 'triplane_human', 'lr': cfg.lr},
             {'params': list(self.gs_decoder_base.parameters()), 'name': 'gs_decoder_base_human', 'lr': cfg.lr},
+            {'params': list(self.hash_grid.parameters()), 'name': 'hash_grid_human', 'lr': cfg.lr},
             {'params': list(self.gs_decoder_refined.parameters()), 'name': 'gs_decoder_refined_human', 'lr': cfg.lr},
             {'params': [self.shape_param], 'name': 'shape_param_human', 'lr': cfg.lr},
         ]
@@ -576,12 +619,9 @@ class HumanGaussianSAM(nn.Module):
         
         shape_params = self.shape_param.to(device)
         if shape_params.dim() == 1:
-            shape_params = shape_params.unsqueeze(0)  # (1, num_shape_comps)
-        
-        # Use zero scale parameters for neutral pose
+            shape_params = shape_params.unsqueeze(0) 
         scale_params = torch.zeros((1, mhr_head.num_scale_comps), device=device, dtype=torch.float32)
         
-        # Perform forward pass with zero pose to get neutral pose vertices
         with torch.no_grad():
             output = mhr_head.mhr_forward(
                 global_trans=torch.zeros((1, 3), device=device, dtype=torch.float32),
@@ -597,7 +637,6 @@ class HumanGaussianSAM(nn.Module):
                 return_joint_rotations=False,
             )
         
-        # Extract vertices and joints from output
         mesh_neutral_pose = output[0][0]  
         joint_neutral_pose = output[1][0] 
         joint_num = sam_3d.joint_num-1
@@ -606,31 +645,20 @@ class HumanGaussianSAM(nn.Module):
         return mesh_neutral_pose, mesh_neutral_pose, joint_neutral_pose, transform_mat_neutral_pose
 
     def forward(self, sam3d_param, cam_param, is_world_coord=False):
-        """Forward pass through the model."""
-        device = self.triplane.device
-        if device.type != 'cuda' and torch.cuda.is_available():
-            device = torch.device('cuda')
-            # Move model parameters to CUDA if not already there
-            if next(self.parameters()).device.type != 'cuda':
-                self.cuda()
-        
+
+        device = self.triplane.device      
         vertex_num = int(self.vertex_num)
         batch_size = 1
         
-        # Extract pose parameters from sam3d_param (matching pth file structure)
         global_trans = torch.zeros((batch_size, 3), device=device)  # MHR uses zeros for global_trans
         global_rot = self._extract_param(sam3d_param, 'global_rot', (batch_size, 3), device)
         body_pose_params = self._extract_param(sam3d_param, 'body_pose_params', (batch_size, 130), device)
         hand_pose_params = self._extract_param(sam3d_param, 'hand_pose_params', (batch_size, 108), device)
-        
-        # Get shape parameters - use learnable shape_param (initialized from dataset average)
-        # Ensure it has the right shape: (batch_size, num_shape_comps)
         shape_params = self.shape_param.to(device)
         if shape_params.dim() == 1:
-            shape_params = shape_params.unsqueeze(0)  # (1, num_shape_comps)
-        # Ensure batch_size matches
-        if shape_params.shape[0] != batch_size:
+            shape_params = shape_params.unsqueeze(0)  
             shape_params = shape_params[:1].expand(batch_size, -1)
+           
         scale_params = self._extract_param(sam3d_param, 'scale_params', (batch_size, self.mhr_head.num_scale_comps), device)
         expr_params = self._extract_param(sam3d_param, 'expr_params', (batch_size, self.mhr_head.num_face_comps), device)
         
@@ -650,136 +678,71 @@ class HumanGaussianSAM(nn.Module):
         mesh_posed = mhr_output[0][0]  
         joint_posed = mhr_output[1][0] 
         joint_rotations = mhr_output[4] if len(mhr_output) > 4 else None
-        mesh_posed[..., [1, 2]] *= -1 
-        if mesh_posed.shape[0] != vertex_num:
-            if mesh_posed.shape[0] > vertex_num:
-                mesh_posed = mesh_posed[:vertex_num]
-            else:
-                padding = torch.zeros((vertex_num - mesh_posed.shape[0], 3), device=device)
-                mesh_posed = torch.cat([mesh_posed, padding], dim=0)
-        
+
+        mesh_posed[..., [1, 2]] *= -1         
         mesh_posed = mesh_posed.to(device).reshape(-1, 3)
         
-        # Extract triplane features and run GSLayer forward
         tri_feat = self.extract_tri_feature()
-        if tri_feat.device != device:
-            tri_feat = tri_feat.to(device)
-        
-        # Base prediction (pose-independent) using GSLayer
-        gs_base = self.gs_decoder_base(tri_feat)  # Returns TensorDict with keys: xyz, scale, rotation, opacity, sh
-        
-        # Extract outputs - GSLayer outputs should already be on correct device
-        mean_offset = gs_base['xyz'].reshape(-1, 3)  # Already activated (sigmoid'd and scaled)
-        scale_base = gs_base['scale'].reshape(-1, 3)  # Already activated (exp'd and clipped)
-        rotation_base = gs_base['rotation'].reshape(-1, 4)  # Already normalized quaternion
-        opacity_base = gs_base['opacity'].reshape(-1, 1)  # Already activated (sigmoid'd or fixed to 1)
-        sh_base = gs_base['sh']  # SH coefficients from GSLayer
-        
-        # Calculate mean_3d (ensure tensors are on same device)
+        gs_base = self.gs_decoder_base(tri_feat) 
+        mean_offset = gs_base['xyz'].reshape(-1, 3) 
+        scale_base = gs_base['scale'].reshape(-1, 3)  
+        rotation_base = gs_base['rotation'].reshape(-1, 4) 
+        opacity_base = gs_base['opacity'].reshape(-1, 1) 
+        sh_base = gs_base['sh'] 
         mean_3d = (mesh_posed + mean_offset).reshape(-1, 3)
-        
-        # Convert SH to RGB using view direction
-        # sh_base shape: [vertex_num, 1, 3] (for sh_degree=0) or [vertex_num, (sh_degree+1)^2, 3]
-        # Reshape to [vertex_num, (sh_degree+1)^2, 3] format expected by eval_sh
-        if sh_base.dim() == 3:
-            sh_base = sh_base.squeeze(1) if sh_base.shape[1] == 1 else sh_base
-        if sh_base.dim() == 2 and sh_base.shape[-1] == 3:
-            # For sh_degree=0, add dimension: [vertex_num, 3] -> [vertex_num, 1, 3]
-            sh_base = sh_base.unsqueeze(1)
-        # Ensure correct shape: [vertex_num, sh_coeffs, 3]
-        if sh_base.shape[0] != vertex_num:
-            if sh_base.shape[0] > vertex_num:
-                sh_base = sh_base[:vertex_num]
-            else:
-                padding = torch.zeros((vertex_num - sh_base.shape[0], sh_base.shape[1], 3), device=device, dtype=sh_base.dtype)
-                sh_base = torch.cat([sh_base, padding], dim=0)
-        # Permute to [vertex_num, 3, sh_coeffs] format for eval_sh
-        sh_base = sh_base.permute(0, 2, 1)  # [vertex_num, 3, sh_coeffs]
-        
-        # Compute view direction for SH evaluation
+        sh_base = sh_base.permute(0, 2, 1) 
         cam_pos = torch.matmul(torch.inverse(cam_param['R']), -cam_param['t'].view(3,1)).view(1,3)
-        if cam_pos.device != mean_3d.device:
-            cam_pos = cam_pos.to(mean_3d.device)
         view_dir = F.normalize(mean_3d - cam_pos, p=2, dim=1)
-        
-        # Evaluate SH to get RGB (sh_degree=0 for now)
-        sh_degree = 0  # Match GSLayer initialization
+        sh_degree = 0 
         rgb_base = torch.clamp_min(eval_sh(sh_degree, sh_base, view_dir) + 0.5, 0.0)
         rgb_base = rgb_base.reshape(-1, 3)
         
-        # Refined prediction (pose-dependent) using GSLayer
-        # Compute pose encoding and normal for refined prediction
-        pose_encoding = torch.zeros((vertex_num, self.body_pose_dim), device=device, dtype=tri_feat.dtype)
+        pose_pca_4d = self._project_pose_to_pca(body_pose_params.squeeze(0))
+        pose_encoding = pose_pca_4d.expand(vertex_num, -1)
         
-        # Compute per-vertex normal
-        with torch.no_grad():
-            if sam_3d.face is not None and sam_3d.face.shape[0] > 0:
-                try:
-                    normal = Meshes(verts=mean_3d[None], faces=torch.LongTensor(sam_3d.face).to(device)[None]).verts_normals_packed().reshape(vertex_num, 3)
-                    if hasattr(self, 'is_cavity') and self.is_cavity is not None:
-                        is_cavity_float = self.is_cavity[:,None].float().to(device)
-                        normal = normal * (1 - is_cavity_float) - normal * is_cavity_float
-                except Exception as e:
-                    print(f"Warning: Failed to compute normals: {e}. Using zeros.")
-                    normal = torch.zeros((vertex_num, 3), device=device, dtype=mean_3d.dtype)
-            else:
-                normal = torch.zeros((vertex_num, 3), device=device, dtype=mean_3d.dtype)
+        position = self.neutral_position.to(device)
+        normal = self.neutral_normal.to(device)
         
-        # Ensure tri_feat is correct shape
-        if tri_feat.shape[0] != vertex_num:
-            tri_feat = tri_feat[:vertex_num] if tri_feat.shape[0] > vertex_num else torch.cat([tri_feat, torch.zeros((vertex_num - tri_feat.shape[0], tri_feat.shape[1]), device=device, dtype=tri_feat.dtype)], dim=0)
-        
-        # Combine features for refined prediction
-        feat_refined = torch.cat((tri_feat, pose_encoding.detach(), normal.detach()), dim=1)
+        # Pass pose, position, and normal through hash grid encoding
+        feat_refined = self.hash_grid(pose_encoding, position, normal)
         gs_refined = self.gs_decoder_refined(feat_refined)
-        
-        # Extract refined outputs - GSLayer outputs should already be on correct device
         mean_offset_offset = gs_refined['xyz'].reshape(-1, 3)
         scale_refined_raw = gs_refined['scale'].reshape(-1, 3)
-        sh_refined = gs_refined['sh']  # SH coefficients from GSLayer
-        
-        # Combine base and refined predictions (residual connection like old code)
+        sh_refined = gs_refined['sh'] 
         mean_3d_refined = (mean_3d + mean_offset_offset).reshape(-1, 3)
-        scale_refined = scale_refined_raw  # Use refined scale directly
-        scale_offset = scale_refined - scale_base  # Compute offset for return value
-        
-        # Convert refined SH to RGB using view direction
-        # sh_refined shape: [vertex_num, 1, 3] (for sh_degree=0) or [vertex_num, (sh_degree+1)^2, 3]
-        # Reshape to [vertex_num, (sh_degree+1)^2, 3] format expected by eval_sh
+        # Use base scale only for refined output
+        scale_refined = scale_base 
+        scale_offset = scale_refined - scale_base 
+
         if sh_refined.dim() == 3:
             sh_refined = sh_refined.squeeze(1) if sh_refined.shape[1] == 1 else sh_refined
         if sh_refined.dim() == 2 and sh_refined.shape[-1] == 3:
-            # For sh_degree=0, add dimension: [vertex_num, 3] -> [vertex_num, 1, 3]
             sh_refined = sh_refined.unsqueeze(1)
-        # Ensure correct shape: [vertex_num, sh_coeffs, 3]
+
         if sh_refined.shape[0] != vertex_num:
             if sh_refined.shape[0] > vertex_num:
                 sh_refined = sh_refined[:vertex_num]
             else:
                 padding = torch.zeros((vertex_num - sh_refined.shape[0], sh_refined.shape[1], 3), device=device, dtype=sh_refined.dtype)
                 sh_refined = torch.cat([sh_refined, padding], dim=0)
-        # Permute to [vertex_num, 3, sh_coeffs] format for eval_sh
-        sh_refined = sh_refined.permute(0, 2, 1)  # [vertex_num, 3, sh_coeffs]
-        
-        # Use same view direction as base (or compute from refined mean_3d)
-        view_dir_refined = F.normalize(mean_3d_refined - cam_pos, p=2, dim=1)
-        
-        # Evaluate SH to get RGB (sh_degree=0 for now)
-        rgb_refined = torch.clamp_min(eval_sh(sh_degree, sh_refined, view_dir_refined) + 0.5, 0.0)
-        rgb_refined = rgb_refined.reshape(-1, 3)
 
-        # Apply translation if provided (check for pred_cam_t or trans)
+        sh_refined = sh_refined.permute(0, 2, 1)  # [vertex_num, 3, sh_coeffs]
+        view_dir_refined = F.normalize(mean_3d_refined - cam_pos, p=2, dim=1)
+        # Compute RGB offset from refined network (additive to base)
+        rgb_refined_offset = torch.clamp_min(eval_sh(sh_degree, sh_refined, view_dir_refined) + 0.5, 0.0)
+        rgb_refined_offset = rgb_refined_offset.reshape(-1, 3)
+        # Add refined RGB offset to base RGB (additive combination)
+        rgb_refined = rgb_base + rgb_refined_offset
+        rgb_refined = rgb_refined.reshape(-1, 3)
         trans_key = 'pred_cam_t' if 'pred_cam_t' in sam3d_param else 'trans'
         trans = self._extract_param(sam3d_param, trans_key, (1, 3), device)
         if trans.dim() == 2 and trans.shape[0] > 0:
             trans = trans[0]
-        # Ensure trans is on same device as mean_3d
         if trans.device != mean_3d.device:
             trans = trans.to(mean_3d.device)
         mean_3d = mean_3d + trans
         mean_3d_refined = mean_3d_refined + trans
-
-        # Transform to camera coordinates if needed
+        
         if not is_world_coord:
             R = cam_param['R'].to(device)
             t = cam_param['t'].to(device)
@@ -791,7 +754,6 @@ class HumanGaussianSAM(nn.Module):
             mean_3d = torch.matmul(R_inv, (mean_3d - t).permute(1, 0)).reshape(3, -1).permute(1, 0)
             mean_3d_refined = torch.matmul(R_inv, (mean_3d_refined - t).permute(1, 0)).reshape(3, -1).permute(1, 0)
         
-        # Ensure outputs have correct shapes
         mean_offset = mean_offset.reshape(vertex_num, 3)
         mean_offset_offset = mean_offset_offset.reshape(vertex_num, 3)
         scale_base = scale_base.reshape(vertex_num, 3)
@@ -803,15 +765,12 @@ class HumanGaussianSAM(nn.Module):
         rgb_refined = rgb_refined.reshape(vertex_num, 3)
         mean_3d = mean_3d.reshape(vertex_num, 3)
         mean_3d_refined = mean_3d_refined.reshape(vertex_num, 3)
-        
-        # Validate and fix NaN/Inf values before returning
-        # Fix scale (must be positive)
+    
         scale_base = torch.clamp(torch.where(torch.isnan(scale_base) | torch.isinf(scale_base) | (scale_base <= 0), 
                                              torch.ones_like(scale_base) * 0.001, scale_base), min=0.001)
         scale_refined = torch.clamp(torch.where(torch.isnan(scale_refined) | torch.isinf(scale_refined) | (scale_refined <= 0), 
                                                 torch.ones_like(scale_refined) * 0.001, scale_refined), min=0.001)
         
-        # Fix rotation (normalize quaternions)
         rotation_base = torch.nn.functional.normalize(
             torch.where(torch.isnan(rotation_base) | torch.isinf(rotation_base),
                        torch.tensor([1.0, 0.0, 0.0, 0.0], device=device, dtype=rotation_base.dtype).expand_as(rotation_base),
@@ -824,32 +783,29 @@ class HumanGaussianSAM(nn.Module):
         # Fix RGB (must be in [0, 1])
         rgb_base = torch.clamp(torch.where(torch.isnan(rgb_base) | torch.isinf(rgb_base),
                                           torch.zeros_like(rgb_base), rgb_base), min=0.0, max=1.0)
+        # Clamp refined RGB after additive combination (base + offset)
         rgb_refined = torch.clamp(torch.where(torch.isnan(rgb_refined) | torch.isinf(rgb_refined),
                                              torch.zeros_like(rgb_refined), rgb_refined), min=0.0, max=1.0)
         
-        # Fix mean_3d (replace NaN/Inf with zeros)
         mean_3d = torch.where(torch.isnan(mean_3d) | torch.isinf(mean_3d), torch.zeros_like(mean_3d), mean_3d)
         mean_3d_refined = torch.where(torch.isnan(mean_3d_refined) | torch.isinf(mean_3d_refined), torch.zeros_like(mean_3d_refined), mean_3d_refined)
         
         return (
             {'mean_3d': mean_3d, 'opacity': opacity_base, 'scale': scale_base, 'rotation': rotation_base, 'rgb': rgb_base},
             {'mean_3d': mean_3d_refined, 'opacity': opacity_base, 'scale': scale_refined, 'rotation': rotation_base, 'rgb': rgb_refined},
-            {'mean_offset': mean_offset, 'mean_offset_offset': mean_offset_offset, 'scale_offset': scale_offset, 'rgb_offset': rgb_refined - rgb_base},
+            {'mean_offset': mean_offset, 'mean_offset_offset': mean_offset_offset, 'scale_offset': scale_offset, 'rgb_offset': rgb_refined_offset},
             mesh_posed
         )
 
     def extract_tri_feature(self):
         """Extract triplane features at query points (mesh vertices).
         Uses bbox-based normalization matching F4DHuman-Priv's triplane_sampler.py
+        Uses cached normalized coordinates for better performance.
         """
         device = self.triplane.device
-        query_points = self.pos_enc_mesh.to(device)
         
-        # Bbox-based normalization matching F4DHuman-Priv
-        bbox_min = self._triplane_bbox_min.to(device)
-        bbox_max = self._triplane_bbox_max.to(device)
-        normalized = 2.0 * (query_points - bbox_min) / (bbox_max - bbox_min) - 1.0
-        xyz = torch.clamp(normalized, -1.0, 1.0)
+        # Use cached normalized coordinates (computed once in init())
+        xyz = self.query_points_normalized.to(device)
         
         x, y, z = xyz[:, 0], xyz[:, 1], xyz[:, 2]
         xy = torch.stack([x, y], dim=1)
@@ -877,16 +833,13 @@ class HumanGaussianSAM(nn.Module):
             mode='bilinear', padding_mode='border', align_corners=True
         )[:, :, :, 0].permute(0, 2, 1)  # [1, N, C]
         
-        # Concatenate and return [N, 3*C]
         tri_feat = torch.cat([feat_xy, feat_xz, feat_yz], dim=2)
-        return tri_feat.squeeze(0)  # Remove batch dimension: [N, 3*C]
+        return tri_feat.squeeze(0) 
 
     def forward_geo_network(self, tri_feat, sam3d_param):
 
         device = self.triplane.device
         tri_feat = tri_feat.to(device)
-        # Use zero pose encoding for now (simplified - ignoring pose-dependent offsets)
-        # In original code, this would use body_pose converted to rotation_6d
         pose_encoding = torch.zeros((tri_feat.shape[0], self.body_pose_dim), device=device)
         geo_offset_feat = self.geo_offset_net(torch.cat((tri_feat, pose_encoding.detach()), 1))
         return self.mean_offset_offset_net(geo_offset_feat), self.scale_offset_net(geo_offset_feat)
@@ -895,20 +848,16 @@ class HumanGaussianSAM(nn.Module):
 
         device = self.triplane.device
         tri_feat, xyz = tri_feat.to(device), xyz.to(device)
-        # Use zero pose encoding for now (simplified - ignoring pose-dependent offsets)
         pose_encoding = torch.zeros((tri_feat.shape[0], self.body_pose_dim), device=device)
         
-        # Compute per-vertex normal (detached, no gradients needed)
         with torch.no_grad():
             if sam_3d.face is not None and sam_3d.face.shape[0] > 0:
                 normal = Meshes(verts=xyz[None], faces=torch.LongTensor(sam_3d.face).to(device)[None]).verts_normals_packed().reshape(xyz.shape[0], 3)
                 if hasattr(self, 'is_cavity') and self.is_cavity is not None:
                     normal = normal * (1 - self.is_cavity[:,None].float().to(device)) - normal * self.is_cavity[:,None].float().to(device)
             else:
-                # Compute normals from mesh if faces not available (simple approximation)
                 normal = torch.zeros((xyz.shape[0], 3), device=device)
         
-        # Combine triplane features with pose encoding and normal (all pose/normal detached)
         feat = torch.cat((tri_feat, pose_encoding.detach(), normal.detach()), 1)
         rgb_offset = self.rgb_offset_net(feat)
         return rgb_offset

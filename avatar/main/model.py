@@ -336,11 +336,10 @@ class Model(nn.Module):
             is_fg = human_renders_refined['mask'] > 0.9
             out['scene_human_img_refined_composed'] = is_fg * human_renders_refined['img'] + (1 - is_fg.float()) * scene_human_renders_refined['img']
             
-            # Save rendered images if it's a checkpoint iteration (every 100 iterations)
-            if visualize:
-                self._save_rendered_images(scene_renders, human_renders, scene_human_renders, 
-                                         human_renders_refined, scene_human_renders_refined,
-                                         face_renders, face_renders_refined, data, cur_itr)
+            # Save rendered images in test mode (always save)
+            self._save_rendered_images(scene_renders, human_renders, scene_human_renders, 
+                                     human_renders_refined, scene_human_renders_refined,
+                                     face_renders, face_renders_refined, data, cur_itr if cur_itr is not None else 0)
             
             return out
     
@@ -414,7 +413,7 @@ class Model(nn.Module):
         if (cur_itr > 0) and (cur_itr % cfg.opacity_reset_interval == 0):
             gaussian.reset_opacity(optimizer)
     
-def get_model(scene, cam_dist, scene_point_num, sam3d_params, avg_shape_param=None):
+def get_model(scene, cam_dist, scene_point_num, sam3d_params, avg_shape_param=None, pose_pca_mean=None, pose_pca_components=None):
     scene_gaussian = SceneGaussian()
     with torch.no_grad():
         if (scene is not None) and (scene_point_num is None):
@@ -426,7 +425,7 @@ def get_model(scene, cam_dist, scene_point_num, sam3d_params, avg_shape_param=No
 
     human_gaussian = HumanGaussianSAM(avg_shape_param=avg_shape_param)
     with torch.no_grad():
-        human_gaussian.init()
+        human_gaussian.init(pose_pca_mean=pose_pca_mean, pose_pca_components=pose_pca_components)
     
     if sam3d_params is not None:
         sam3d_param_dict = SAM3DParamDict()
