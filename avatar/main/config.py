@@ -38,7 +38,7 @@ class Config:
     lpips_weight = 0.2
 
     ## dataset
-    dataset = 'NeuMan' # Custom, NeuMan
+    dataset = 'NeuMan' # Custom, NeuMan, AnimatableHuman
 
     ## others
     num_thread = 8
@@ -49,7 +49,8 @@ class Config:
     ## directory
     cur_dir = osp.dirname(os.path.abspath(__file__))
     root_dir = osp.join(cur_dir, '..')
-    data_dir = osp.join(root_dir, 'data')
+    data_module_dir = osp.join(root_dir, 'data')
+    data_dir = data_module_dir
     output_dir = osp.join(root_dir, 'output')
     model_dir = osp.join(output_dir, 'model_dump')
     vis_dir = osp.join(output_dir, 'vis')
@@ -58,10 +59,15 @@ class Config:
     test_check_dir = osp.join(output_dir, 'test_check')  # Default value
     human_model_path = osp.join('..', 'common', 'utils', 'human_model_files')
 
-    def set_args(self, subject_id, fit_pose_to_test=False, continue_train=False, output_dir=None):
+    def set_args(self, subject_id, fit_pose_to_test=False, continue_train=False, output_dir=None,
+                 dataset=None, data_dir=None):
         self.subject_id = subject_id
         self.fit_pose_to_test = fit_pose_to_test
         self.continue_train = continue_train
+        if dataset is not None:
+            self.dataset = dataset
+        if data_dir is not None:
+            self.data_dir = osp.abspath(data_dir)
         
         # Set learning rate based on mode
         if self.fit_pose_to_test:
@@ -94,6 +100,9 @@ class Config:
         # Create test_check directory
         os.makedirs(self.test_check_dir, exist_ok=True)
 
+        add_pypath(self.data_module_dir)
+        add_pypath(osp.join(self.data_module_dir, self.dataset))
+
     def set_stage(self, itr):
         if itr < self.warmup_itr:
             self.is_warmup = True
@@ -104,8 +113,8 @@ cfg = Config()
 
 sys.path.insert(0, osp.join(cfg.root_dir, 'common'))
 from utils.dir import add_pypath, make_folder
-add_pypath(osp.join(cfg.data_dir))
-add_pypath(osp.join(cfg.data_dir, cfg.dataset))
+add_pypath(osp.join(cfg.data_module_dir))
+add_pypath(osp.join(cfg.data_module_dir, cfg.dataset))
 make_folder(cfg.model_dir)
 make_folder(cfg.vis_dir)
 make_folder(cfg.log_dir)

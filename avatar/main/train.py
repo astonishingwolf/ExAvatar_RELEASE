@@ -67,6 +67,8 @@ def parse_args():
     parser.add_argument('--triplane_checkpoint', type=str, default=None, help='Path to triplane checkpoint (.pth)')
     parser.add_argument('--gslayer_checkpoint', type=str, default=None, help='Path to GSLayer checkpoint (.pth)')
     parser.add_argument('--output_dir', type=str, default=None, help='Output directory for checkpoints and test_check results. Will create output_dir/subject_id/ structure.')
+    parser.add_argument('--dataset', type=str, default='NeuMan', choices=['NeuMan', 'Custom', 'AnimatableHuman'], help='Dataset type to use')
+    parser.add_argument('--data_dir', type=str, default=None, help='Root directory containing subject data')
 
     args = parser.parse_args()
     assert args.subject_id, "Please set subject ID"
@@ -74,7 +76,8 @@ def parse_args():
 
 def main():
     args = parse_args()
-    cfg.set_args(args.subject_id, args.fit_pose_to_test, args.continue_train, output_dir=args.output_dir)
+    cfg.set_args(args.subject_id, args.fit_pose_to_test, args.continue_train,
+                 output_dir=args.output_dir, dataset=args.dataset, data_dir=args.data_dir)
 
     trainer = Trainer()
     trainer._make_batch_generator()

@@ -160,6 +160,141 @@ def load_sam3d_params(motion_path):
     return sam3d_params, avg_shape_param
 
 
+def load_sam3d_params_phone(motion_path, subject_id):
+    """Load SAM 3D parameters from phone-videos dataset format.
+
+    Phone-videos uses filenames like: test_{subject}_frame_{frame:06d}.jpg
+    or train_{subject}_frame_{frame:06d}.jpg
+
+    Args:
+        motion_path: Path to mhr_results.pth file
+        subject_id: Subject ID to filter (e.g., "5" or 5)
+
+    Returns:
+        sam3d_params: Dict mapping frame_idx -> SAM3D parameters
+        avg_shape_param: Average shape parameter tensor
+    """
+    sam3d_params = {}
+    avg_shape_param = None
+
+    if not osp.exists(motion_path):
+        raise RuntimeError(f"Motion path not found: {motion_path}")
+
+    print(f"Loading SAM 3D results from {motion_path} for subject {subject_id}")
+
+    def to_numpy(val):
+        if isinstance(val, torch.Tensor):
+            return val.cpu().numpy().astype(np.float32)
+        elif isinstance(val, np.ndarray):
+            return val.astype(np.float32)
+        else:
+            return np.array(val, dtype=np.float32)
+
+    def parse_phone_filename(filename):
+        """Parse phone-videos filename format.
+
+        Format: {split}_{subject}_frame_{frame:06d}.jpg
+        Example: test_5_frame_000123.jpg -> (subject_id=5, frame_idx=123)
+
+        Returns: (subject_id, frame_idx) or (None, None) if parsing fails
+        """
+        base = filename.split('.')[0]
+        if '_frame_' not in base:
+            return None, None
+
+        try:
+            parts = base.split('_frame_')
+            frame_idx = int(parts[1])
+            prefix_parts = parts[0].split('_')
+            subj_id = prefix_parts[-1] if len(prefix_parts) >= 2 else None
+            return subj_id, frame_idx
+        except (ValueError, IndexError):
+            return None, None
+
+    data = torch.load(motion_path, map_location='cpu', weights_only=False)
+    results_dict = data.get('results', {})
+
+    subject_id_str = str(subject_id)
+
+    for image_filename, image_result in results_dict.items():
+        if image_filename in ['metadata', 'failed_images']:
+            continue
+
+        # Parse phone-videos filename format
+        subj_id, frame_idx = parse_phone_filename(image_filename)
+        if subj_id is None or frame_idx is None:
+            continue
+
+        # Filter by subject_id
+        if subj_id != subject_id_str:
+            continue
+
+        nested_results = image_result.get('results', [])
+        if not nested_results or len(nested_results) == 0:
+            continue
+
+        person_result = nested_results[0]
+        sam3d_output = {}
+
+        if 'pred_vertices' in person_result:
+            sam3d_output['pred_vertices'] = to_numpy(person_result['pred_vertices'])
+        if 'pred_keypoints_3d' in person_result:
+            sam3d_output['pred_keypoints_3d'] = to_numpy(person_result['pred_keypoints_3d'])
+        if 'pred_pose_raw' in person_result:
+            sam3d_output['pred_pose_raw'] = to_numpy(person_result['pred_pose_raw'])
+        if 'pred_cam_t' in person_result:
+            sam3d_output['pred_cam_t'] = to_numpy(person_result['pred_cam_t'])
+        elif 'trans' in person_result:
+            sam3d_output['pred_cam_t'] = to_numpy(person_result['trans'])
+        if 'global_rot' in person_result:
+            sam3d_output['global_rot'] = to_numpy(person_result['global_rot'])
+        if 'body_pose_params' in person_result:
+            sam3d_output['body_pose_params'] = to_numpy(person_result['body_pose_params'])
+        if 'hand_pose_params' in person_result:
+            sam3d_output['hand_pose_params'] = to_numpy(person_result['hand_pose_params'])
+        if 'shape_params' in person_result:
+            sam3d_output['shape_params'] = to_numpy(person_result['shape_params'])
+        if 'scale_params' in person_result:
+            sam3d_output['scale_params'] = to_numpy(person_result['scale_params'])
+        if 'expr_params' in person_result:
+            sam3d_output['expr_params'] = to_numpy(person_result['expr_params'])
+
+        # Check if camera parameters are stored in the pth file
+        if 'cam_int' in person_result or 'focal_length' in person_result:
+            if 'cam_int' in person_result:
+                cam_int = to_numpy(person_result['cam_int'])
+                if cam_int.shape == (3, 3):
+                    sam3d_output['focal'] = np.array([cam_int[0, 0], cam_int[1, 1]], dtype=np.float32)
+                    sam3d_output['princpt'] = np.array([cam_int[0, 2], cam_int[1, 2]], dtype=np.float32)
+            elif 'focal_length' in person_result:
+                focal = to_numpy(person_result['focal_length'])
+                if isinstance(focal, np.ndarray) and focal.shape == (2,):
+                    sam3d_output['focal'] = focal
+                else:
+                    focal_val = float(focal) if not isinstance(focal, np.ndarray) else float(focal.item() if focal.size == 1 else focal[0])
+                    sam3d_output['focal'] = np.array([focal_val, focal_val], dtype=np.float32)
+
+        if sam3d_output:
+            sam3d_params[frame_idx] = sam3d_output
+
+    print(f"Loaded SAM 3D parameters for {len(sam3d_params)} frames (subject {subject_id})")
+
+    # Calculate average shape parameter
+    shape_params_list = []
+    for frame_idx, frame_data in sam3d_params.items():
+        if 'shape_params' in frame_data:
+            shape_params = frame_data['shape_params']
+            if isinstance(shape_params, np.ndarray):
+                shape_params_list.append(shape_params)
+
+    if len(shape_params_list) > 0:
+        avg_shape_param_np = np.mean(shape_params_list, axis=0)
+        avg_shape_param = torch.FloatTensor(avg_shape_param_np)
+        print(f"Calculated average shape_param from {len(shape_params_list)} frames, shape: {avg_shape_param.shape}")
+
+    return sam3d_params, avg_shape_param
+
+
 def create_model_from_checkpoints(triplane_path, gslayer_path, avg_shape_param=None):
     """Create model and load pretrained triplane and GSLayer weights.
     
@@ -200,8 +335,14 @@ def main():
     cfg.set_args(args.subject_id, output_dir=args.output_dir)
     
     # Load motion parameters
+    # Try original loader first (NeuMan format)
     sam3d_params, avg_shape_param = load_sam3d_params(args.motion_path)
-    
+
+    # If no frames loaded, try phone-videos format loader
+    if len(sam3d_params) == 0:
+        print("No frames loaded with NeuMan format, trying phone-videos format...")
+        sam3d_params, avg_shape_param = load_sam3d_params_phone(args.motion_path, args.subject_id)
+
     if len(sam3d_params) == 0:
         raise RuntimeError("No motion parameters loaded!")
     

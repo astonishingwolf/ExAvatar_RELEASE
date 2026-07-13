@@ -356,7 +356,13 @@ class HumanGaussianSAM(nn.Module):
         triplane_bbox_max = (0.7185, 1.8126, 0.2759)
         self.register_buffer('_triplane_bbox_min', torch.tensor(triplane_bbox_min, dtype=torch.float32))
         self.register_buffer('_triplane_bbox_max', torch.tensor(triplane_bbox_max, dtype=torch.float32))
-        
+
+        self.fix_setup = False
+        if self.fix_setup:
+            fix_rotation = isotropic_gaussians = True
+        else:
+            fix_rotation = isotropic_gaussians = False
+
         self.gs_decoder_base = GSLayer(
             in_channels=tri_feat_dim,  # 768 = 256 * 3
             use_rgb=True,
@@ -370,8 +376,8 @@ class HumanGaussianSAM(nn.Module):
             restrict_offset=True,
             xyz_offset_max_step=0.1,
             fix_opacity=True,
-            fix_rotation=True,
-            isotropic_gaussians=True,
+            fix_rotation=fix_rotation,
+            isotropic_gaussians=isotropic_gaussians,
             use_fine_feat=False,
             do_initialize=True,
         )
@@ -917,7 +923,7 @@ class HumanGaussianSAM(nn.Module):
         # Fix mean_3d (replace NaN/Inf with zeros)
         mean_3d = torch.where(torch.isnan(mean_3d) | torch.isinf(mean_3d), torch.zeros_like(mean_3d), mean_3d)
         mean_3d_refined = torch.where(torch.isnan(mean_3d_refined) | torch.isinf(mean_3d_refined), torch.zeros_like(mean_3d_refined), mean_3d_refined)
-        
+
         return (
             {'mean_3d': mean_3d, 'opacity': opacity_base, 'scale': scale_base, 'rotation': rotation_base, 'rgb': rgb_base},
             {'mean_3d': mean_3d_refined, 'opacity': opacity_base, 'scale': scale_refined, 'rotation': rotation_base, 'rgb': rgb_refined},
@@ -930,7 +936,16 @@ class HumanGaussianSAM(nn.Module):
         Uses bbox-based normalization matching F4DHuman-Priv's triplane_sampler.py
         """
         if hasattr(self, 'triplane_sampler'):
-            self.triplane_sampler.set_query_points(self.pos_enc_mesh)
+            query_points = torch.load('query_points.pth')
+            #diff = (self.pos_enc_mesh - query_points).abs().max()
+            #print(f"Diff between pos_enc_mesh and target: {diff}")
+            #import trimesh
+            #pc = torch.cat([self.pos_enc_mesh, query_points], dim=0)
+            #color = np.array([[255, 0, 0], [0, 255, 0]]).repeat(pc.shape[0] // 2, axis=0)
+            #mesh = trimesh.PointCloud(pc.cpu().numpy(), colors=color.reshape(-1, 3))
+            #mesh.export('pos_enc_mesh.ply');
+
+            self.triplane_sampler.set_query_points(query_points)
             return self.triplane_sampler.sample_triplane(self.triplane)
 
         device = self.triplane.device

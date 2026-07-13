@@ -168,7 +168,19 @@ class NeuMan(torch.utils.data.Dataset):
                     
                     if 'shape_params' in person_result:
                         sam3d_output['shape_params'] = to_numpy(person_result['shape_params'])
-                    
+
+                    # Add MHR model params (packed 204-dim) if available - this is the preferred format
+                    if 'mhr_model_params' in person_result:
+                        sam3d_output['mhr_model_params'] = to_numpy(person_result['mhr_model_params'])
+                    elif 'model_params' in person_result:
+                        sam3d_output['model_params'] = to_numpy(person_result['model_params'])
+
+                    # Add expression params
+                    if 'expr_params' in person_result:
+                        sam3d_output['expr_params'] = to_numpy(person_result['expr_params'])
+                    elif 'face_expr' in person_result:
+                        sam3d_output['expr_params'] = to_numpy(person_result['face_expr'])
+
                     if sam3d_output:  # Only add if we have some data
                         sam3d_params[frame_idx] = sam3d_output
                         processed_count += 1

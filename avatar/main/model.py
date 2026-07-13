@@ -18,7 +18,7 @@ from config import cfg
 import torch
 import torch.nn as nn
 from torch.nn import functional as F
-from nets.module_sam import SceneGaussian, HumanGaussianSAM, SAM3DParamDict, GaussianRenderer
+from nets.module_mhr import SceneGaussian, HumanGaussianMHR, SAM3DParamDict, GaussianRenderer
 from nets.layer import MeshRenderer
 from nets.loss import RGBLoss, SSIM, LPIPS, LaplacianReg, JointOffsetSymmetricReg, HandMeanReg, HandRGBReg, ArmRGBReg
 from utils.sam import sam_3d
@@ -117,13 +117,17 @@ class Model(nn.Module):
             human_asset, human_asset_refined, human_offset, mesh_neutral_pose = self.human_gaussian(sam3d_param, {k: v[i] for k,v in data['cam_param'].items()})
             
             # clamp scale in early of the training as garbage large scales from randomly initialized networks take HUGE GPU memory
-            key_list = ['mean_3d', 'scale', 'rotation', 'rgb']
+            key_list = ['mean_3d', 'scale', 'rotation', 'rgb', 'scale_wo_clamp']
+            human_asset['scale_wo_clamp'] = human_asset['scale'].clone()
+            human_asset_refined['scale_wo_clamp'] = human_asset_refined['scale'].clone()
+            """
             if (mode == 'train') and cfg.is_warmup:
                 human_asset['scale_wo_clamp'] = human_asset['scale'].clone()
                 human_asset['scale'] = torch.clamp(human_asset['scale'], max=0.001)
                 human_asset_refined['scale_wo_clamp'] = human_asset_refined['scale'].clone()
                 human_asset_refined['scale'] = torch.clamp(human_asset_refined['scale'], max=0.001)
                 key_list += ['scale_wo_clamp']
+            """
 
             # gather assets
             for key in key_list:
@@ -424,7 +428,7 @@ def get_model(scene, cam_dist, scene_point_num, sam3d_params, avg_shape_param=No
         else:
             assert 0, 'Unsupported initialization'
 
-    human_gaussian = HumanGaussianSAM(avg_shape_param=avg_shape_param)
+    human_gaussian = HumanGaussianMHR(avg_shape_param=avg_shape_param)
     with torch.no_grad():
         human_gaussian.init()
     

@@ -8,14 +8,16 @@ from torch.utils.data import DataLoader
 import torch.optim
 import torchvision.transforms as transforms
 import numpy as np
+import importlib
 from config import cfg
 from timer import Timer
 from logger import colorlogger
 from torch.nn.parallel.data_parallel import DataParallel
 from model import get_model
 
-# dynamic dataset import
-exec('from ' + cfg.dataset + ' import ' + cfg.dataset)
+def get_dataset_class():
+    module = importlib.import_module(cfg.dataset)
+    return getattr(module, cfg.dataset)
 
 def get_expon_lr_func(
     lr_init, lr_final, lr_delay_steps=0, lr_delay_mult=1.0, max_steps=1000000
@@ -110,7 +112,8 @@ class Trainer(Base):
     def _make_batch_generator(self):
         # data load and construct batch generator
         self.logger.info("Creating dataset...")
-        trainset_loader = eval(cfg.dataset)(transforms.ToTensor(), 'train')
+        dataset_cls = get_dataset_class()
+        trainset_loader = dataset_cls(transforms.ToTensor(), 'train')
         self.itr_per_epoch = math.ceil(len(trainset_loader) / cfg.num_gpus / cfg.batch_size)
         self.batch_generator = DataLoader(dataset=trainset_loader, batch_size=cfg.num_gpus*cfg.batch_size, shuffle=True, num_workers=cfg.num_thread, pin_memory=True)
         self.scene = trainset_loader.scene
@@ -179,7 +182,8 @@ class Tester(Base):
     def _make_batch_generator(self):
         # data load and construct batch generator
         self.logger.info("Creating dataset...")
-        testset_loader = eval(cfg.dataset)(transforms.ToTensor(), 'test')
+        dataset_cls = get_dataset_class()
+        testset_loader = dataset_cls(transforms.ToTensor(), 'test')
         batch_generator = DataLoader(dataset=testset_loader, batch_size=cfg.num_gpus*cfg.batch_size, shuffle=False, num_workers=cfg.num_thread, pin_memory=True)
         
         self.testset = testset_loader
@@ -205,4 +209,3 @@ class Tester(Base):
         model.eval()
 
         self.model = model
-
